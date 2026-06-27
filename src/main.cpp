@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -147,6 +148,51 @@ void feed_touch(Cpu& cpu, SDL_Window* win, int kind, int wx, int wy) {
     cpu.run_guest(g_on[kind], {g_glesform, g_glesform, g_pt_obj, g_ti_obj}, ret);
 }
 
+// ---- function argument tracer (stdin: "args <func> <types> [count]") ----
+// Arms a patch on a guest function so the next N calls print their arguments.
+// Each char of <types> is one argument, in order:
+//   i=int  u=uint  x/p=hex pointer  f=float  s=C-string  b=bool
+// Per the AAPCS hard-float ABI, integer/pointer args (r0-r3, then stack) and
+// float args (s0..) are counted independently -- e.g. a member fn that takes
+// (this, uint, bool, float, float, float) is "pubfff".
+struct ArgTrace {
+    std::string types;
+    int remaining;
+};
+std::map<uint32_t, ArgTrace> g_arg_traces;
+
+bool arg_trace_fn(Cpu& c) {
+    uint32_t pc = c.reg(UC_ARM_REG_PC) & ~1u;
+    auto it = g_arg_traces.find(pc);
+    if (it == g_arg_traces.end() || it->second.remaining <= 0) {
+        return false; // not armed -> run the function normally
+    }
+    std::string out;
+    char buf[256];
+    int ii = 0, fi = 0; // independent integer / float arg counters
+    for (size_t k = 0; k < it->second.types.size(); k++) {
+        if (k) {
+            out += ", ";
+        }
+        switch (it->second.types[k]) {
+        case 'f': snprintf(buf, sizeof buf, "%g", c.argf32(fi++)); break;
+        case 'i': snprintf(buf, sizeof buf, "%d", (int)c.arg32(ii++)); break;
+        case 'u': snprintf(buf, sizeof buf, "%u", c.arg32(ii++)); break;
+        case 'b': snprintf(buf, sizeof buf, "%s", c.arg32(ii++) ? "true" : "false"); break;
+        case 's': {
+            uint32_t p = c.arg32(ii++);
+            snprintf(buf, sizeof buf, "0x%x \"%s\"", p, p ? c.read_cstr(p, 120).c_str() : "");
+            break;
+        }
+        default: snprintf(buf, sizeof buf, "0x%x", c.arg32(ii++)); break; // x/p/unknown
+        }
+        out += buf;
+    }
+    printf("[args] 0x%x(%s)\n", pc, out.c_str());
+    it->second.remaining--;
+    return false; // let the real function run
+}
+
 // Handle one command line; returns false if it asked to quit.
 bool handle_cmd(Cpu& cpu, SDL_Window* win, std::string c) {
     if (c.compare(0, 3, "\xEF\xBB\xBF") == 0) {
@@ -194,6 +240,28 @@ bool handle_cmd(Cpu& cpu, SDL_Window* win, std::string c) {
             g_gesture.push_back({pts[0], pts[1], TK_RELEASED}); // single point = tap
         }
         printf("[touch] gesture queued: %zu point(s)\n", n);
+    } else if (verb == "args") {
+        // args <func-substring-or-0xADDR> <types> [count]
+        char fn[192] = {0}, types[64] = {0};
+        int count = 1;
+        if (sscanf(arg.c_str(), "%191s %63s %d", fn, types, &count) >= 2 && cpu.img) {
+            uint32_t addr = (fn[0] == '0' && (fn[1] == 'x' || fn[1] == 'X'))
+                                ? (uint32_t)strtoul(fn, nullptr, 16)
+                                : cpu.img->resolve(fn);
+            if (!addr && fn[0] != '0') {
+                addr = cpu.img->resolve_contains(fn);
+            }
+            if (!addr) {
+                printf("[args] function not found: %s\n", fn);
+            } else {
+                bool fresh = g_arg_traces.find(addr) == g_arg_traces.end();
+                g_arg_traces[addr] = {types, count};
+                if (fresh) {
+                    cpu.patch(addr, arg_trace_fn);
+                }
+                printf("[args] armed 0x%x types=%s count=%d\n", addr, types, count);
+            }
+        }
     } else if (verb == "quit" || verb == "q") {
         return false;
     } else if (!verb.empty()) {
