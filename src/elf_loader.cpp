@@ -1,7 +1,7 @@
 #include "elf_loader.h"
 #include <cstdio>
 #include <cstring>
-#include <elf.h>
+#include "compat/elf.h"
 #include <fstream>
 
 #ifndef R_ARM_ABS32

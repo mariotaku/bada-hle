@@ -1,12 +1,131 @@
-#include <GL/gl.h>
+// Keep our own int main(): don't let SDL #define main -> SDL_main (which would
+// require linking SDL2main and a WinMain shim). We call SDL_SetMainReady() below.
+#define SDL_MAIN_HANDLED
 #include <SDL2/SDL.h>
+#include <SDL2/SDL_opengl.h>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 namespace fs = std::filesystem;
+
+// ---- stdin command interface (for scripted control: screenshots, quit) ----
+// A reader thread blocks on std::cin and queues whole lines; the frame loop
+// drains them without blocking. Commands: "screenshot [path]" / "shot [path]",
+// "quit". Lets a driver capture the live framebuffer deterministically.
+namespace {
+std::mutex g_cmd_mtx;
+std::deque<std::string> g_cmds;
+
+void stdin_reader() {
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        std::lock_guard<std::mutex> lk(g_cmd_mtx);
+        g_cmds.push_back(line);
+    }
+}
+bool pop_cmd(std::string& out) {
+    std::lock_guard<std::mutex> lk(g_cmd_mtx);
+    if (g_cmds.empty()) {
+        return false;
+    }
+    out = std::move(g_cmds.front());
+    g_cmds.pop_front();
+    return true;
+}
+
+// Read the on-screen (front) framebuffer and save it as a BMP via SDL.
+void save_screenshot(SDL_Window* win, const std::string& path) {
+    int w = 0, h = 0;
+    SDL_GL_GetDrawableSize(win, &w, &h);
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+    std::vector<uint8_t> px((size_t)w * h * 4);
+    glReadBuffer(GL_FRONT); // what's actually displayed (post-swap)
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    glReadBuffer(GL_BACK);
+    SDL_Surface* s = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ABGR8888);
+    if (!s) {
+        printf("[shot] surface alloc failed: %s\n", SDL_GetError());
+        return;
+    }
+    for (int y = 0; y < h; y++) { // GL origin is bottom-left -> flip to top-left
+        memcpy((uint8_t*)s->pixels + (size_t)y * s->pitch,
+               px.data() + (size_t)(h - 1 - y) * w * 4, (size_t)w * 4);
+    }
+    printf(SDL_SaveBMP(s, path.c_str()) == 0 ? "[shot] saved %dx%d -> %s\n"
+                                             : "[shot] save FAILED %dx%d -> %s\n",
+           w, h, path.c_str());
+    SDL_FreeSurface(s);
+}
+
+// Read back a host texture object's level-0 image (as RGBA8) and save it as BMP.
+// Lets us tell whether a texture *uploaded* correctly vs. fails to *draw*.
+void dump_texture(const std::string& arg) {
+    int id = atoi(arg.c_str());
+    std::string path = "tex.bmp";
+    if (auto sp = arg.find(' '); sp != std::string::npos) {
+        path = arg.substr(sp + 1);
+    }
+    GLint prev = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)id);
+    GLint w = 0, h = 0;
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
+    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
+    if (w <= 0 || h <= 0) {
+        printf("[dumptex] tex %d has no level-0 image\n", id);
+        glBindTexture(GL_TEXTURE_2D, (GLuint)prev);
+        return;
+    }
+    std::vector<uint8_t> px((size_t)w * h * 4);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    glBindTexture(GL_TEXTURE_2D, (GLuint)prev);
+    SDL_Surface* s = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ABGR8888);
+    if (s) {
+        memcpy(s->pixels, px.data(), px.size());
+        SDL_SaveBMP(s, path.c_str());
+        SDL_FreeSurface(s);
+        printf("[dumptex] tex %d %dx%d -> %s\n", id, w, h, path.c_str());
+    }
+}
+
+// Handle one command line; returns false if it asked to quit.
+bool handle_cmd(SDL_Window* win, std::string c) {
+    if (c.compare(0, 3, "\xEF\xBB\xBF") == 0) {
+        c.erase(0, 3); // strip a leading UTF-8 BOM (some stdin writers emit one)
+    }
+    size_t lead = c.find_first_not_of(" \t");
+    if (lead != std::string::npos) {
+        c.erase(0, lead);
+    }
+    while (!c.empty() && (c.back() == '\r' || c.back() == ' ' || c.back() == '\t')) {
+        c.pop_back(); // strip trailing CR/space (Windows pipes keep \r)
+    }
+    size_t sp = c.find(' ');
+    std::string verb = c.substr(0, sp);
+    std::string arg = (sp == std::string::npos) ? "" : c.substr(sp + 1);
+    if (verb == "screenshot" || verb == "shot") {
+        save_screenshot(win, arg.empty() ? "screenshot.bmp" : arg);
+    } else if (verb == "dumptex") {
+        dump_texture(arg);
+    } else if (verb == "quit" || verb == "q") {
+        return false;
+    } else if (!verb.empty()) {
+        printf("[cmd] unknown: %s\n", verb.c_str());
+    }
+    return true;
+}
+} // namespace
 
 // Find the app's executable (Bin/*.exe) inside a package directory.
 static std::string find_exe(const std::string& binDir) {
@@ -115,6 +234,7 @@ int main(int argc, char** argv) {
            appid.c_str(), max_frames ? std::to_string(max_frames).c_str() : "infinite");
 
     // ---- SDL window + GL context (compatibility profile for fixed-function) ----
+    SDL_SetMainReady(); // we used SDL_MAIN_HANDLED; tell SDL the entry point ran
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         printf("SDL_Init: %s\n", SDL_GetError());
         return 1;
@@ -228,6 +348,7 @@ int main(int argc, char** argv) {
         // ---- Timer-driven frame loop: each frame = one OnTimerExpired -> Draw ----
         uint32_t ote = img.resolve_contains("14OnTimerExpiredE");
         printf("[boot] OnTimerExpired @ 0x%x -- entering frame loop\n", ote);
+        std::thread(stdin_reader).detach(); // scriptable: "screenshot <path>" / "quit"
         int frames = 0;
         for (bool running = true; running;) {
             SDL_Event ev;
@@ -235,6 +356,10 @@ int main(int argc, char** argv) {
                 if (ev.type == SDL_QUIT) {
                     running = false;
                 }
+            }
+            std::string cmd;
+            while (pop_cmd(cmd)) {
+                running = handle_cmd(win, cmd) && running;
             }
             if (ote) { // OnTimerExpired self-arms the timer and calls Draw()
                 uint32_t rr = 0;

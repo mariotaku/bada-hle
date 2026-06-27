@@ -3,7 +3,12 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
-#include <cxxabi.h>
+#if defined(__has_include)
+#  if __has_include(<cxxabi.h>)
+#    include <cxxabi.h>
+#    define BADA_HAVE_CXXABI 1
+#  endif
+#endif
 #include <map>
 #include <unordered_map>
 #include <vector>
@@ -17,6 +22,11 @@ static std::unordered_map<std::string, bool> g_warned_unknown;
 void register_handler(const char* name, Handler h) { g_handlers[name] = h; }
 
 std::string demangle(const std::string& name) {
+#ifdef BADA_HAVE_CXXABI
+    // Guest symbols use the Itanium C++ ABI mangling (GCC/Clang). Only the
+    // Itanium demangler understands them; MSVC's UnDecorateSymbolName does not,
+    // so on toolchains without <cxxabi.h> we leave the name mangled (it is only
+    // used for diagnostic logging).
     int status = 0;
     char* d = abi::__cxa_demangle(name.c_str(), nullptr, nullptr, &status);
     if (status == 0 && d) {
@@ -24,6 +34,7 @@ std::string demangle(const std::string& name) {
         free(d);
         return r;
     }
+#endif
     return name;
 }
 
@@ -37,6 +48,10 @@ void init_dispatch() {
 }
 
 void call(const std::string& name, Cpu& cpu) {
+    static const bool g_trace = getenv("BADA_TRACE") != nullptr;
+    if (g_trace) {
+        fprintf(stderr, "[call] %s\n", name.c_str());
+    }
     g_calls[name]++;
     auto it = g_handlers.find(name);
     if (it != g_handlers.end()) {

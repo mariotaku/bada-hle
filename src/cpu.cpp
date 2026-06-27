@@ -3,7 +3,7 @@
 #include "hle/dispatch.h"
 #include <cstdio>
 #include <cstring>
-#include <elf.h>
+#include "compat/elf.h"
 
 #ifndef R_ARM_ABS32
 #define R_ARM_ABS32 2

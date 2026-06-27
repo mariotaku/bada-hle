@@ -43,7 +43,19 @@ target_link_libraries(bada-hle PRIVATE
     OpenGL::GL)
 
 if(MSVC)
+    # NOMINMAX: stop <windows.h> (pulled in by SDL/GL) from defining min/max
+    #   macros that clobber std::min/std::max.
+    # WIN32_LEAN_AND_MEAN: trim the <windows.h> surface.
+    # _CRT_SECURE_NO_WARNINGS: allow portable fopen/etc. without /sdl noise.
+    target_compile_definitions(bada-hle PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
     target_compile_options(bada-hle PRIVATE /W3 /wd4101 /wd4244)
+    # pkg-config resolves the RELEASE static SDL2/Unicorn (SDL2-static.lib from
+    # x64-windows-static/lib), which are built against the *release* static CRT
+    # (/MT) even in a Debug build. Use /MT here too (NOT /MTd): a debug-CRT app
+    # linked against release-CRT static libs aborts at runtime on heap-validation
+    # / iterator-debug-level mismatch. Switch to dynamic deps -> drop this.
+    set_property(TARGET bada-hle PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded")
 else()
     target_compile_options(bada-hle PRIVATE -g -O0 -Wall -Wno-unused-parameter)
 endif()

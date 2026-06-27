@@ -1,9 +1,10 @@
 #include "cpu.h"
 #include "dispatch.h"
 #include <SDL2/SDL.h>
-#define GL_GLEXT_PROTOTYPES
-#include <GL/gl.h>
-#include <GL/glext.h>
+// SDL_opengl.h pulls in <windows.h> in the right order on MSVC (so GL/gl.h's
+// WINGDIAPI/APIENTRY are defined) and bundles SDL_opengl_glext.h, which supplies
+// the GL 2.0+/glext typedefs and tokens we resolve via SDL_GL_GetProcAddress.
+#include <SDL2/SDL_opengl.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -110,8 +111,24 @@ int getiv_count(GLenum pn) {
     }
 }
 void getiv_into_guest(Cpu& c, GLenum pn, uint32_t out) {
-    GLint v[16] = {0};
-    host<void (*)(GLenum, GLint*)>("glGetIntegerv")(pn, v);
+    // glGetIntegerv writes a pname-dependent number of GLints into the caller's
+    // buffer. getiv_count() is only how many we forward to the *guest*; the host
+    // driver writes as many as the pname implies regardless. Most pnames write
+    // <=4, but GL_COMPRESSED_TEXTURE_FORMATS writes GL_NUM_COMPRESSED_TEXTURE_
+    // FORMATS entries (20+ on desktop GL) -- so size the scratch buffer to what
+    // the driver will actually write, or it smashes the stack (MSVC /GS fastfail
+    // on Windows; silent corruption elsewhere).
+    auto host_getiv = host<void (*)(GLenum, GLint*)>("glGetIntegerv");
+    size_t cap = 16;
+    if (pn == 0x86A3 /*GL_COMPRESSED_TEXTURE_FORMATS*/) {
+        GLint nf = 0;
+        host_getiv(0x86A2 /*GL_NUM_COMPRESSED_TEXTURE_FORMATS*/, &nf);
+        if (nf > (GLint)cap) {
+            cap = (size_t)nf;
+        }
+    }
+    std::vector<GLint> v(cap, 0);
+    host_getiv(pn, v.data());
     int n = getiv_count(pn);
     for (int i = 0; i < n; i++) {
         c.write_u32(out + i * 4, (uint32_t)v[i]);
@@ -293,10 +310,11 @@ void gl_drawarrays(Cpu& c) {
 // it natively, so forward 1:1; client arrays + texture data translate from guest.
 struct FFArray {
     bool enabled = false;
-    uint32_t ptr = 0;
+    uint32_t ptr = 0; // client pointer (guest addr) OR byte offset into `vbo`
     GLint size = 4;
     GLenum type = GL_FLOAT;
     GLsizei stride = 0;
+    GLuint vbo = 0; // guest's GL_ARRAY_BUFFER bound when the pointer was set (0 = client array)
 };
 FFArray g_ff_vertex, g_ff_color, g_ff_texcoord, g_ff_normal;
 GLuint g_ff_vbo[4] = {0, 0, 0, 0};
@@ -378,11 +396,20 @@ void g1_deletetextures(Cpu& c) {
     glDeleteTextures(n, ids.data());
 }
 uint32_t pixel_bytes(GLenum fmt, GLenum type) {
+    // Packed 16-bit types are a single 2-byte value PER PIXEL (not per channel).
+    switch (type) {
+    case GL_UNSIGNED_SHORT_5_6_5:
+    case GL_UNSIGNED_SHORT_4_4_4_4:
+    case GL_UNSIGNED_SHORT_5_5_5_1:
+        return 2;
+    default:
+        break;
+    }
+    // Unpacked: one byte per channel (GL_UNSIGNED_BYTE).
     int ch = (fmt == GL_RGBA) ? 4 : (fmt == GL_RGB)           ? 3
                                 : (fmt == GL_LUMINANCE_ALPHA) ? 2
                                                               : 1;
-    int bp = (type == GL_UNSIGNED_BYTE) ? 1 : 2; // 565/5551/4444 are 2 bytes
-    return ch * bp;
+    return ch;
 }
 void g1_teximage2d(Cpu& c) {
     GLenum tgt = c.arg32(0);
@@ -446,14 +473,33 @@ void g1_disableclientstate(Cpu& c) {
         g_ff_normal.enabled = false;
     }
 }
-void g1_vertexpointer(Cpu& c) { g_ff_vertex = {g_ff_vertex.enabled, c.arg32(3), (GLint)c.arg32(0), c.arg32(1), (GLsizei)c.arg32(2)}; }
-void g1_colorpointer(Cpu& c) { g_ff_color = {g_ff_color.enabled, c.arg32(3), (GLint)c.arg32(0), c.arg32(1), (GLsizei)c.arg32(2)}; }
-void g1_texcoordpointer(Cpu& c) { g_ff_texcoord = {g_ff_texcoord.enabled, c.arg32(3), (GLint)c.arg32(0), c.arg32(1), (GLsizei)c.arg32(2)}; }
-void g1_normalpointer(Cpu& c) { g_ff_normal = {g_ff_normal.enabled, c.arg32(2), 3, c.arg32(0), (GLsizei)c.arg32(1)}; }
+GLuint cur_array_buffer() {
+    GLint b = 0;
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &b);
+    return (GLuint)b;
+}
+void g1_vertexpointer(Cpu& c) { g_ff_vertex = {g_ff_vertex.enabled, c.arg32(3), (GLint)c.arg32(0), c.arg32(1), (GLsizei)c.arg32(2), cur_array_buffer()}; }
+void g1_colorpointer(Cpu& c) { g_ff_color = {g_ff_color.enabled, c.arg32(3), (GLint)c.arg32(0), c.arg32(1), (GLsizei)c.arg32(2), cur_array_buffer()}; }
+void g1_texcoordpointer(Cpu& c) { g_ff_texcoord = {g_ff_texcoord.enabled, c.arg32(3), (GLint)c.arg32(0), c.arg32(1), (GLsizei)c.arg32(2), cur_array_buffer()}; }
+void g1_normalpointer(Cpu& c) { g_ff_normal = {g_ff_normal.enabled, c.arg32(2), 3, c.arg32(0), (GLsizei)c.arg32(1), cur_array_buffer()}; }
+// set(a, off): enable the client state and point at byte offset `off` into the
+// currently-bound GL_ARRAY_BUFFER (0 for our translated client-array VBO).
 void ff_bind(Cpu& c, FFArray& a, int slot, void (*set)(FFArray&, GLuint), uint32_t vcount) {
-    if (!a.enabled || !a.ptr) {
+    if (!a.enabled) {
         return;
     }
+    if (a.vbo) {
+        // Server-side VBO (FruitNinja's models): the guest already uploaded the
+        // data to this buffer (mirrored host-side via glBufferData); `a.ptr` is a
+        // byte offset into it. Bind it and point straight at the offset.
+        host<bindfn>("glBindBuffer")(GL_ARRAY_BUFFER, a.vbo);
+        set(a, a.ptr);
+        return;
+    }
+    if (!a.ptr) {
+        return;
+    }
+    // Client array (guest pointer): copy guest memory into our scratch VBO.
     uint32_t stride = a.stride ? a.stride : a.size * type_size(a.type);
     std::vector<uint8_t> d(stride * vcount);
     c.read_mem(a.ptr, d.data(), d.size());
@@ -462,30 +508,30 @@ void ff_bind(Cpu& c, FFArray& a, int slot, void (*set)(FFArray&, GLuint), uint32
     }
     host<bindfn>("glBindBuffer")(GL_ARRAY_BUFFER, g_ff_vbo[slot]);
     host<datafn>("glBufferData")(GL_ARRAY_BUFFER, d.size(), d.data(), GL_STREAM_DRAW);
-    set(a, g_ff_vbo[slot]);
+    set(a, 0);
 }
 void ff_bind_all(Cpu& c, uint32_t vcount) {
-    if (g_ff_vertex.enabled && g_ff_vertex.ptr) {
+    if (g_ff_vertex.enabled && (g_ff_vertex.vbo || g_ff_vertex.ptr)) {
         ff_bind(
-            c, g_ff_vertex, 0, [](FFArray& a, GLuint) {glEnableClientState(GL_VERTEX_ARRAY);glVertexPointer(a.size,a.type,a.stride,0); }, vcount);
+            c, g_ff_vertex, 0, [](FFArray& a, GLuint off) {glEnableClientState(GL_VERTEX_ARRAY);glVertexPointer(a.size,a.type,a.stride,(const void*)(uintptr_t)off); }, vcount);
     } else {
         glDisableClientState(GL_VERTEX_ARRAY);
     }
-    if (g_ff_color.enabled && g_ff_color.ptr) {
+    if (g_ff_color.enabled && (g_ff_color.vbo || g_ff_color.ptr)) {
         ff_bind(
-            c, g_ff_color, 1, [](FFArray& a, GLuint) {glEnableClientState(GL_COLOR_ARRAY);glColorPointer(a.size,a.type,a.stride,0); }, vcount);
+            c, g_ff_color, 1, [](FFArray& a, GLuint off) {glEnableClientState(GL_COLOR_ARRAY);glColorPointer(a.size,a.type,a.stride,(const void*)(uintptr_t)off); }, vcount);
     } else {
         glDisableClientState(GL_COLOR_ARRAY);
     }
-    if (g_ff_texcoord.enabled && g_ff_texcoord.ptr) {
+    if (g_ff_texcoord.enabled && (g_ff_texcoord.vbo || g_ff_texcoord.ptr)) {
         ff_bind(
-            c, g_ff_texcoord, 2, [](FFArray& a, GLuint) {glEnableClientState(GL_TEXTURE_COORD_ARRAY);glTexCoordPointer(a.size,a.type,a.stride,0); }, vcount);
+            c, g_ff_texcoord, 2, [](FFArray& a, GLuint off) {glEnableClientState(GL_TEXTURE_COORD_ARRAY);glTexCoordPointer(a.size,a.type,a.stride,(const void*)(uintptr_t)off); }, vcount);
     } else {
         glDisableClientState(GL_TEXTURE_COORD_ARRAY);
     }
-    if (g_ff_normal.enabled && g_ff_normal.ptr) {
+    if (g_ff_normal.enabled && (g_ff_normal.vbo || g_ff_normal.ptr)) {
         ff_bind(
-            c, g_ff_normal, 3, [](FFArray& a, GLuint) {glEnableClientState(GL_NORMAL_ARRAY);glNormalPointer(a.type,a.stride,0); }, vcount);
+            c, g_ff_normal, 3, [](FFArray& a, GLuint off) {glEnableClientState(GL_NORMAL_ARRAY);glNormalPointer(a.type,a.stride,(const void*)(uintptr_t)off); }, vcount);
     } else {
         glDisableClientState(GL_NORMAL_ARRAY);
     }
@@ -494,30 +540,51 @@ void g1_drawarrays(Cpu& c) {
     GLenum m = c.arg32(0);
     GLint f = c.arg32(1);
     GLsizei n = c.arg32(2);
+    GLint save_abuf = 0;
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &save_abuf);
     ff_bind_all(c, f + n);
     glDrawArrays(m, f, n);
-    host<bindfn>("glBindBuffer")(GL_ARRAY_BUFFER, 0);
+    host<bindfn>("glBindBuffer")(GL_ARRAY_BUFFER, (GLuint)save_abuf); // restore guest binding
 }
 void g1_drawelements(Cpu& c) {
     GLenum m = c.arg32(0);
     GLsizei n = c.arg32(1);
     GLenum t = c.arg32(2);
     uint32_t ip = c.arg32(3);
-    uint32_t isz = type_size(t);
-    std::vector<uint8_t> idx(n * isz);
-    c.read_mem(ip, idx.data(), idx.size());
-    uint32_t maxi = 0;
-    for (int i = 0; i < n; i++) {
-        uint32_t v = (isz == 1) ? idx[i] : (isz == 2) ? ((uint16_t*)idx.data())[i]
-                                                      : ((uint32_t*)idx.data())[i];
-        if (v > maxi) {
-            maxi = v;
+    GLint guest_ebo = 0, save_abuf = 0; // guest's bound buffers (restored at exit)
+    glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &guest_ebo);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &save_abuf);
+
+    std::vector<uint8_t> idx;  // host copy of client-side indices (EBO mode: empty)
+    const void* host_idx;      // what we hand glDrawElements
+    if (guest_ebo) {
+        // Server-side indices (FruitNinja models): the guest's mirrored EBO stays
+        // bound and `ip` is a byte offset into it. Vertex arrays are VBO-backed,
+        // so vcount is unused by ff_bind_all.
+        ff_bind_all(c, 0);
+        host_idx = (const void*)(uintptr_t)ip;
+    } else {
+        // Client-side indices: read from guest memory, size client arrays by the
+        // max index, draw from the host copy.
+        uint32_t isz = type_size(t);
+        idx.resize((size_t)n * isz);
+        c.read_mem(ip, idx.data(), idx.size());
+        uint32_t maxi = 0;
+        for (int i = 0; i < n; i++) {
+            uint32_t v = (isz == 1) ? idx[i] : (isz == 2) ? ((uint16_t*)idx.data())[i]
+                                                          : ((uint32_t*)idx.data())[i];
+            if (v > maxi) {
+                maxi = v;
+            }
         }
+        ff_bind_all(c, maxi + 1);
+        host<bindfn>("glBindBuffer")(GL_ELEMENT_ARRAY_BUFFER, 0);
+        host_idx = idx.data();
     }
-    ff_bind_all(c, maxi + 1);
-    host<bindfn>("glBindBuffer")(GL_ELEMENT_ARRAY_BUFFER, 0);
-    glDrawElements(m, n, t, idx.data());
-    host<bindfn>("glBindBuffer")(GL_ARRAY_BUFFER, 0);
+    glDrawElements(m, n, t, host_idx);
+    // Restore the guest's buffer bindings (ff_bind/our client path mutate them).
+    host<bindfn>("glBindBuffer")(GL_ARRAY_BUFFER, (GLuint)save_abuf);
+    host<bindfn>("glBindBuffer")(GL_ELEMENT_ARRAY_BUFFER, (GLuint)guest_ebo);
 }
 void g1_getintegerv(Cpu& c) { getiv_into_guest(c, c.arg32(0), c.arg32(1)); }
 void g1_getstring(Cpu& c) {
