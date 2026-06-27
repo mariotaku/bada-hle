@@ -1,0 +1,68 @@
+#include "dispatch.h"
+#include "cpu.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cxxabi.h>
+#include <map>
+#include <unordered_map>
+#include <vector>
+
+namespace hle {
+
+static std::unordered_map<std::string, Handler> g_handlers;
+static std::map<std::string, uint64_t> g_calls; // name -> count
+static std::unordered_map<std::string, bool> g_warned_unknown;
+
+void register_handler(const char* name, Handler h) { g_handlers[name] = h; }
+
+std::string demangle(const std::string& name) {
+    int status = 0;
+    char* d = abi::__cxa_demangle(name.c_str(), nullptr, nullptr, &status);
+    if (status == 0 && d) {
+        std::string r(d);
+        free(d);
+        return r;
+    }
+    return name;
+}
+
+void init_dispatch() {
+    register_libc();
+    register_gl();
+    register_osp();
+    register_io(); // after osp: real ByteBuffer/File override the audio stubs
+    register_stdcxx();
+    printf("[hle] %zu handlers registered\n", g_handlers.size());
+}
+
+void call(const std::string& name, Cpu& cpu) {
+    g_calls[name]++;
+    auto it = g_handlers.find(name);
+    if (it != g_handlers.end()) {
+        it->second(cpu);
+        return;
+    }
+
+    // Default behaviour: Osp::* and everything else -> log once, return 0.
+    if (!g_warned_unknown[name]) {
+        g_warned_unknown[name] = true;
+        printf("[hle] STUB %s\n", demangle(name).c_str());
+    }
+    cpu.set_ret32(0);
+}
+
+void dump_stats() {
+    printf("\n===== HLE call report (viability trace) =====\n");
+    // Sort by count desc.
+    std::vector<std::pair<std::string, uint64_t>> v(g_calls.begin(), g_calls.end());
+    std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second > b.second; });
+    for (auto& [name, cnt] : v) {
+        bool handled = g_handlers.count(name) > 0;
+        printf("  %8llu  %-7s %s\n", (unsigned long long)cnt,
+               handled ? "[impl]" : "[stub]", demangle(name).c_str());
+    }
+    printf("  total distinct symbols called: %zu\n", v.size());
+}
+
+} // namespace hle

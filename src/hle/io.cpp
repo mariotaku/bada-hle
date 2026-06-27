@@ -1,0 +1,392 @@
+#include "cpu.h"
+#include "dispatch.h"
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <string>
+#include <vector>
+
+// File-system + ByteBuffer HLE. The game loads assets (textures/fonts/meshes)
+// from the FruitNinjaBada package via Osp::Io::File into Osp::Base::ByteBuffer.
+//
+// ByteBuffer's real layout (shared __BufferData + array start) is non-trivial,
+// but the game only touches it through Osp methods we control, so we back it
+// with a host-side registry keyed by the guest object address.
+//
+// Bada paths are CASE-INSENSITIVE; the host FS (Linux) is not, so each path
+// component is resolved case-insensitively against the package directory.
+
+namespace fs = std::filesystem;
+
+namespace {
+
+std::string g_pkg_root; // .../FruitNinjaBada
+std::string g_home;     // writable /Home relocation (.../FruitNinjaBada/Home)
+
+void mkdir_p(const std::string& path) {
+    std::error_code ec;
+    fs::create_directories(path, ec);
+}
+
+struct Buf {
+    uint32_t data = 0;
+    int cap = 0;
+    int pos = 0;
+    int limit = 0;
+};
+struct File {
+    std::vector<uint8_t> data;
+    size_t pos = 0;
+};
+std::map<uint32_t, Buf> g_bufs;           // ByteBuffer object -> backing store
+std::map<uint32_t, File> g_files;         // File object -> loaded contents
+std::map<uint32_t, uint64_t> g_attr_size; // FileAttributes object -> size
+
+bool iequals(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); i++) {
+        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Resolve `rel` (relative to root) walking each component case-insensitively.
+std::string ci_resolve(const std::string& root, const std::string& rel) {
+    fs::path cur = root;
+    size_t i = 0;
+    while (i < rel.size()) {
+        while (i < rel.size() && (rel[i] == '/' || rel[i] == '\\')) {
+            i++;
+        }
+        size_t j = i;
+        while (j < rel.size() && rel[j] != '/' && rel[j] != '\\') {
+            j++;
+        }
+        if (j == i) {
+            break;
+        }
+        std::string comp = rel.substr(i, j - i);
+        i = j;
+        std::error_code ec;
+        if (fs::exists(cur / comp, ec)) {
+            cur /= comp;
+            continue;
+        }                  // exact (fast path)
+        std::string match; // else case-insensitive scan
+        for (auto& e : fs::directory_iterator(cur, ec)) {
+            if (iequals(e.path().filename().string(), comp)) {
+                match = e.path().filename().string();
+                break;
+            }
+        }
+        if (ec || match.empty()) {
+            return "";
+        }
+        cur /= match;
+    }
+    return cur.string();
+}
+
+// The guest path with a leading "/Home/" stripped (bada's app private dir).
+std::string home_rel(const std::string& guest) {
+    std::string g = guest;
+    while (!g.empty() && (g[0] == '/' || g[0] == '\\')) {
+        g.erase(g.begin());
+    }
+    if (g.size() >= 5 && iequals(g.substr(0, 5), "Home/")) {
+        g = g.substr(5);
+    }
+    return g;
+}
+
+// Host path for WRITING a guest /Home path: under the writable home dir, with
+// the sub-path preserved and parent dirs created. The game writes generated/
+// cached data (and save files) here; reads must resolve back to the same place.
+std::string write_path(const std::string& guest) {
+    std::string full = g_home + "/" + home_rel(guest);
+    if (auto s = full.find_last_of('/'); s != std::string::npos) {
+        mkdir_p(full.substr(0, s));
+    }
+    return full;
+}
+
+// Resolve a guest path to a host file (case-insensitive). Check the writable
+// /Home relocation FIRST (so a generated/written file overrides), then the
+// read-only bundle (Data/, then Res/). Sub-paths preserved.
+std::string resolve(const std::string& guest) {
+    std::string rel = home_rel(guest);
+    std::string base = rel;
+    if (auto p = base.find_last_of("/\\"); p != std::string::npos) {
+        base = base.substr(p + 1);
+    }
+    if (auto r = ci_resolve(g_home, rel); !r.empty()) {
+        return r;
+    }
+    for (const std::string& cand : {"Data/" + rel, "Res/" + rel, rel, "Data/" + base, "Res/" + base}) {
+        if (auto r = ci_resolve(g_pkg_root, cand); !r.empty()) {
+            return r;
+        }
+    }
+    return "";
+}
+
+// Osp::Base::String: +0 vptr, +4 __capacity, +8 __length, +12 __pValue (mchar* UTF-16)
+std::string read_string(Cpu& c, uint32_t obj) {
+    uint32_t pv = c.read_u32(obj + 12);
+    int len = (int)c.read_u32(obj + 8);
+    std::string s;
+    for (int i = 0; i < len && i < 4096; i++) {
+        uint16_t ch;
+        c.read_mem(pv + i * 2, &ch, 2);
+        s.push_back((char)ch);
+    }
+    return s;
+}
+
+// ---- ByteBuffer ----
+void bb_ctor(Cpu& c) {
+    uint32_t o = c.arg32(0);
+    if (o) {
+        c.write_u32(o, c.noop_vtable());
+    }
+    g_bufs[o] = Buf{};
+    c.set_ret32(o);
+}
+void bb_construct(Cpu& c) {
+    uint32_t o = c.arg32(0);
+    int cap = c.arg32(1);
+    uint32_t data = c.alloc(cap ? cap : 1, 4);
+    std::vector<uint8_t> z(cap, 0);
+    if (cap) {
+        c.write_mem(data, z.data(), cap);
+    }
+    g_bufs[o] = {data, cap, 0, cap};
+    c.set_ret32(0);
+}
+void bb_getpointer(Cpu& c) { c.set_ret32(g_bufs.count(c.arg32(0)) ? g_bufs[c.arg32(0)].data : 0); }
+void bb_getbyte(Cpu& c) {
+    auto it = g_bufs.find(c.arg32(0));
+    int idx = c.arg32(1);
+    uint8_t v = 0;
+    if (it != g_bufs.end() && idx < it->second.cap) {
+        c.read_mem(it->second.data + idx, &v, 1);
+    }
+    c.write_mem(c.arg32(2), &v, 1);
+    c.set_ret32(0);
+}
+void bb_setbyte(Cpu& c) {
+    auto it = g_bufs.find(c.arg32(0));
+    uint8_t v = c.arg32(1);
+    if (it != g_bufs.end() && it->second.pos < it->second.cap) {
+        c.write_mem(it->second.data + it->second.pos++, &v, 1);
+    }
+    c.set_ret32(0);
+}
+
+// ---- File ----
+void file_ctor(Cpu& c) {
+    uint32_t o = c.arg32(0);
+    if (o) {
+        c.write_u32(o, c.noop_vtable());
+    }
+    c.set_ret32(o);
+}
+void file_construct(Cpu& c) {
+    uint32_t o = c.arg32(0);
+    std::string path = read_string(c, c.arg32(1));
+    std::string host = resolve(path);
+    if (host.empty()) {
+        printf("[io] File::Construct(\"%s\") -> NOT FOUND\n", path.c_str());
+        c.set_ret32(0x80000000);
+        return;
+    }
+    FILE* f = fopen(host.c_str(), "rb");
+    if (!f) {
+        c.set_ret32(0x80000000);
+        return;
+    }
+    File fl;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    fl.data.resize(n);
+    if (n) {
+        size_t rd = fread(fl.data.data(), 1, n, f);
+        (void)rd;
+    }
+    fclose(f);
+    g_files[o] = std::move(fl);
+    c.set_ret32(0);
+}
+void file_read(Cpu& c) {
+    auto fi = g_files.find(c.arg32(0));
+    auto bi = g_bufs.find(c.arg32(1));
+    if (fi == g_files.end() || bi == g_bufs.end()) {
+        c.set_ret32(0x80000000);
+        return;
+    }
+    File& f = fi->second;
+    Buf& b = bi->second;
+    size_t n = std::min((size_t)b.cap, f.data.size() - f.pos);
+    if (n) {
+        c.write_mem(b.data, &f.data[f.pos], n);
+    }
+    f.pos += n;
+    b.limit = n;
+    c.set_ret32(0); // returns count? engine treats E_SUCCESS=0; report via buffer limit
+}
+void file_dtor(Cpu& c) {
+    g_files.erase(c.arg32(0));
+    c.set_ret32(0);
+}
+void file_getattributes(Cpu& c) {
+    std::string path = read_string(c, c.arg32(0));
+    uint32_t attr = c.arg32(1);
+    std::string host = resolve(path);
+    std::error_code ec;
+    if (host.empty()) {
+        c.set_ret32(0x80000000);
+        return;
+    }
+    auto sz = fs::file_size(host, ec);
+    if (ec) {
+        c.set_ret32(0x80000000);
+        return;
+    }
+    g_attr_size[attr] = sz;
+    c.set_ret32(0);
+}
+void fileattr_ctor(Cpu& c) {
+    uint32_t o = c.arg32(0);
+    if (o) {
+        c.write_u32(o, c.noop_vtable());
+    }
+    c.set_ret32(o);
+}
+void fileattr_getsize(Cpu& c) { c.set_ret64(g_attr_size.count(c.arg32(0)) ? g_attr_size[c.arg32(0)] : 0); }
+
+// ---- C stdio (FreeType and the engine load files via fopen/fread) ----
+std::map<uint32_t, FILE*> g_cfiles;
+uint32_t g_cfile_next = 0x9000;
+void c_fopen(Cpu& c) {
+    std::string path = c.read_cstr(c.arg32(0)), mode = c.read_cstr(c.arg32(1));
+    bool writing = mode.find('w') != std::string::npos || mode.find('a') != std::string::npos;
+    std::string host = writing ? write_path(path) : resolve(path);
+    if (host.empty()) {
+        printf("[io] fopen(\"%s\") NOT FOUND\n", path.c_str());
+        c.set_ret32(0);
+        return;
+    }
+    FILE* f = fopen(host.c_str(), mode.find('b') != std::string::npos ? mode.c_str() : (mode + "b").c_str());
+    if (!f) {
+        c.set_ret32(0);
+        return;
+    }
+    uint32_t h = g_cfile_next++;
+    g_cfiles[h] = f;
+    c.set_ret32(h);
+}
+FILE* cf(uint32_t h) {
+    auto it = g_cfiles.find(h);
+    return it == g_cfiles.end() ? nullptr : it->second;
+}
+void c_fread(Cpu& c) {
+    uint32_t ptr = c.arg32(0);
+    size_t sz = c.arg32(1), nm = c.arg32(2);
+    FILE* f = cf(c.arg32(3));
+    if (!f || !sz || !nm) {
+        c.set_ret32(0);
+        return;
+    }
+    size_t total = sz * nm;
+    if (total > 64u * 1024 * 1024) {
+        printf("[io] fread rejected huge size %zu\n", total);
+        c.set_ret32(0);
+        return;
+    }
+    std::vector<uint8_t> b(total);
+    size_t got = fread(b.data(), sz, nm, f);
+    if (got) {
+        c.write_mem(ptr, b.data(), got * sz);
+    }
+    c.set_ret32(got);
+}
+void c_fwrite(Cpu& c) {
+    uint32_t ptr = c.arg32(0);
+    size_t sz = c.arg32(1), nm = c.arg32(2);
+    FILE* f = cf(c.arg32(3));
+    if (!f || !sz) {
+        c.set_ret32(0);
+        return;
+    }
+    std::vector<uint8_t> b(sz * nm);
+    c.read_mem(ptr, b.data(), b.size());
+    c.set_ret32(fwrite(b.data(), sz, nm, f));
+}
+void c_fseek(Cpu& c) {
+    FILE* f = cf(c.arg32(0));
+    c.set_ret32(f ? fseek(f, (int32_t)c.arg32(1), c.arg32(2)) : -1);
+}
+void c_ftell(Cpu& c) {
+    FILE* f = cf(c.arg32(0));
+    c.set_ret32(f ? ftell(f) : -1);
+}
+void c_rewind(Cpu& c) {
+    FILE* f = cf(c.arg32(0));
+    if (f) {
+        rewind(f);
+    }
+    c.set_ret32(0);
+}
+void c_fclose(Cpu& c) {
+    uint32_t h = c.arg32(0);
+    FILE* f = cf(h);
+    if (f) {
+        fclose(f);
+        g_cfiles.erase(h);
+    }
+    c.set_ret32(0);
+}
+
+} // namespace
+
+namespace hle {
+void set_package_root(const std::string& root) {
+    g_pkg_root = root;
+    g_home = root + "/Home";
+    mkdir_p(g_home);
+    printf("[io] package root: %s (home: %s)\n", root.c_str(), g_home.c_str());
+}
+
+void register_io() {
+    register_handler("_ZN3Osp4Base10ByteBufferC1Ev", bb_ctor);
+    register_handler("_ZN3Osp4Base10ByteBufferC2Ev", bb_ctor);
+    register_handler("_ZN3Osp4Base10ByteBuffer9ConstructEi", bb_construct);
+    register_handler("_ZNK3Osp4Base10ByteBuffer10GetPointerEv", bb_getpointer);
+    register_handler("_ZNK3Osp4Base10ByteBuffer7GetByteEiRh", bb_getbyte);
+    register_handler("_ZN3Osp4Base10ByteBuffer7SetByteEh", bb_setbyte);
+
+    register_handler("_ZN3Osp2Io4FileC1Ev", file_ctor);
+    register_handler("_ZN3Osp2Io4FileD1Ev", file_dtor);
+    register_handler("_ZN3Osp2Io4File9ConstructERKNS_4Base6StringES5_b", file_construct);
+    register_handler("_ZN3Osp2Io4File4ReadERNS_4Base10ByteBufferE", file_read);
+    register_handler("_ZN3Osp2Io4File13GetAttributesERKNS_4Base6StringERNS0_14FileAttributesE", file_getattributes);
+    register_handler("_ZN3Osp2Io14FileAttributesC1Ev", fileattr_ctor);
+    register_handler("_ZN3Osp2Io14FileAttributesD1Ev", file_dtor);
+    register_handler("_ZNK3Osp2Io14FileAttributes11GetFileSizeEv", fileattr_getsize);
+
+    register_handler("fopen", c_fopen);
+    register_handler("fread", c_fread);
+    register_handler("fwrite", c_fwrite);
+    register_handler("fseek", c_fseek);
+    register_handler("ftell", c_ftell);
+    register_handler("rewind", c_rewind);
+    register_handler("fclose", c_fclose);
+}
+} // namespace hle

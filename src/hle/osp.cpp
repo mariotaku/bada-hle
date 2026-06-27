@@ -1,0 +1,252 @@
+#include "cpu.h"
+#include "dispatch.h"
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+
+// Osp framework HLE. Most of the 108 Osp::* methods still fall through to the
+// default stub; the ones implemented here build *real* guest objects so callers
+// see valid state instead of zeros.
+
+namespace {
+
+// Osp::Base::String layout (inherits Osp::Base::Object, which has a vtable):
+//   +0  vptr        (Object vtable)
+//   +4  __capacity  (int)
+//   +8  __length    (int)
+//   +12 __pValue    (mchar* = wchar_t*, 2-byte UTF-16, NUL-terminated)
+// Size 16. mchar is 2 bytes (Tag_ABI_PCS_wchar_t: 2).
+constexpr uint32_t STR_VPTR = 0, STR_CAP = 4, STR_LEN = 8, STR_PVAL = 12;
+
+// Build a String object at `obj` from a UTF-16 array of `len` mchars (without
+// the terminator) already gathered host-side.
+void string_construct(Cpu& c, uint32_t obj, const std::vector<uint16_t>& u16) {
+    uint32_t len = u16.size();
+    uint32_t cap = len < 16 ? 16 : len + 1;
+    uint32_t buf = c.alloc(cap * 2, 2);
+    if (len) {
+        c.write_mem(buf, u16.data(), len * 2);
+    }
+    uint16_t nul = 0;
+    c.write_mem(buf + len * 2, &nul, 2);
+    c.write_u32(obj + STR_VPTR, 0); // TODO: synthesize Object vtable when a virtual call faults
+    c.write_u32(obj + STR_CAP, cap);
+    c.write_u32(obj + STR_LEN, len);
+    c.write_u32(obj + STR_PVAL, buf);
+}
+
+// Osp::Base::String::String(wchar_t const*)  -- r0=this, r1=mchar* src
+void str_ctor_wchar(Cpu& c) {
+    uint32_t obj = c.arg32(0), src = c.arg32(1);
+    std::vector<uint16_t> u16;
+    if (src) {
+        for (;;) {
+            uint16_t ch;
+            c.read_mem(src + u16.size() * 2, &ch, 2);
+            if (!ch) {
+                break;
+            }
+            u16.push_back(ch);
+        }
+    }
+    string_construct(c, obj, u16);
+}
+
+// Osp::Base::String::String(char const*)  -- r0=this, r1=char* src (widen to UTF-16)
+void str_ctor_char(Cpu& c) {
+    uint32_t obj = c.arg32(0);
+    std::string s = c.read_cstr(c.arg32(1));
+    std::vector<uint16_t> u16(s.begin(), s.end());
+    string_construct(c, obj, u16);
+}
+
+// Osp::Base::String::~String()  -- bump allocator: nothing to free
+void str_dtor(Cpu& c) { c.set_ret32(0); }
+
+// --- Osp::Base::Collection::ArrayList (32 bytes) ---
+// Built virtually-callable: the bootstrap dispatches Add() through [vtable+16].
+// The launch-arg list is not read by OnAppInitializing, so the list is a no-op
+// container -- it just needs a valid vtable so virtual calls don't crash.
+uint32_t g_arraylist_vt = 0;
+void arraylist_ctor(Cpu& c) {
+    uint32_t obj = c.arg32(0);
+    if (!g_arraylist_vt) {
+        g_arraylist_vt = c.make_vtable(40); // all no-op (Add/cleanup safe)
+    }
+    for (int i = 0; i < 32; i += 4) {
+        c.write_u32(obj + i, 0);
+    }
+    c.write_u32(obj, g_arraylist_vt); // vptr
+    c.set_ret32(obj);
+}
+void arraylist_construct(Cpu& c) { c.set_ret32(0); } // E_SUCCESS; capacity ignored
+
+// --- Osp::App::Application::Execute(factory, IList*, AppAttributeType) ---
+// Never returns in real bada (runs the event loop). Here we stash the factory
+// and stop emulation; the host loop then drives factory -> OnAppInitializing ->
+// per-frame as separate top-level guest calls (no nested uc_emu_start).
+void app_execute(Cpu& c) {
+    c.exec_factory = c.arg32(0);
+    c.exec_args = c.arg32(1);
+    printf("[hle] Application::Execute(factory=0x%x, args=0x%x, attr=%u) -> host loop\n",
+           c.exec_factory, c.exec_args, c.arg32(2));
+    c.request_exit();
+    c.set_ret32(0);
+}
+
+// --- Generic stubs for not-yet-implemented Osp objects ---
+// Any class whose ctor we stub still needs a valid vtable so the guest's virtual
+// dispatch (ldr vtable; ldr [vtable+N]; blx) lands on a no-op instead of reading
+// a null vtable. stub_ctor installs the shared no-op vtable on `this`.
+void stub_ctor(Cpu& c) {
+    uint32_t o = c.arg32(0);
+    if (o) {
+        c.write_u32(o, c.noop_vtable());
+    }
+    c.set_ret32(o);
+}
+void ret_ok(Cpu& c) { c.set_ret32(0); } // E_SUCCESS
+
+// Application::GetAppFrame() -> IAppFrame whose GetFrame() (vtable slot 9) returns
+// a Frame (Container). Frame::AddControl (slot 24) and AppFrame's other slots fall
+// through to the no-op vtable, returning 0 == E_SUCCESS.
+uint32_t g_appframe = 0, g_frame = 0;
+void frame_getframe(Cpu& c) { c.set_ret32(g_frame); }
+void app_getappframe(Cpu& c) {
+    if (!g_appframe) {
+        g_frame = c.make_stub_object(256, 64);                  // the Frame/Container
+        uint32_t vt = c.make_vtable(64, {{9, frame_getframe}}); // AppFrame: slot 9 = GetFrame
+        g_appframe = c.alloc(64, 8);
+        for (int i = 0; i < 64; i += 4) {
+            c.write_u32(g_appframe + i, 0);
+        }
+        c.write_u32(g_appframe, vt);
+    }
+    c.set_ret32(g_appframe);
+}
+
+// Build an Osp::Base::String (vptr/cap/len/mchar*) at `obj` from ASCII.
+void build_string(Cpu& c, uint32_t obj, const char* s) {
+    std::vector<uint16_t> u16;
+    for (const char* p = s; *p; p++) {
+        u16.push_back((uint8_t)*p);
+    }
+    string_construct(c, obj, u16);
+}
+
+// --- System / Locales (language detection -> report English/US) ---
+// SettingInfo::GetValue(String key, bool& out) -> write false (e.g. SilentMode off)
+void settinginfo_getvalue_bool(Cpu& c) {
+    c.write_u32(c.arg32(1), 0);
+    c.set_ret32(0);
+}
+// LocaleManager::GetSystemLocale() -> returns Locale by value (sret: r0=&ret)
+void locale_get_system(Cpu& c) {
+    uint32_t ret = c.arg32(0);
+    c.write_u32(ret, c.noop_vtable());
+    c.set_ret32(ret);
+}
+// Locale::GetLanguageCode()/GetCountryCode() const -> String by value (sret)
+void locale_lang(Cpu& c) {
+    uint32_t ret = c.arg32(0);
+    build_string(c, ret, "eng");
+    c.set_ret32(ret);
+}
+void locale_country(Cpu& c) {
+    uint32_t ret = c.arg32(0);
+    build_string(c, ret, "US");
+    c.set_ret32(ret);
+}
+
+// --- Timer: host drives OnTimerExpired; Construct stashes the timer, Start arms it ---
+void timer_construct(Cpu& c) {
+    c.timer_obj = c.arg32(0);
+    c.set_ret32(0);
+}
+void timer_start(Cpu& c) {
+    c.timer_active = true;
+    c.set_ret32(0);
+}
+
+// Control::GetBounds(int& x, int& y, int& w, int& h) -- report the form's full
+// (device) size so Draw()'s glViewport and aspect ratio are correct.
+// Control::GetBounds returns the portrait device panel (480x800). The binary's
+// InitGL swaps these into glViewport(0,0,800,480) -- it renders landscape from
+// portrait bounds -- so this must stay 480x800 (confirmed by RE).
+void control_getbounds(Cpu& c) {
+    c.write_u32(c.arg32(1), 0);
+    c.write_u32(c.arg32(2), 0); // x, y
+    c.write_u32(c.arg32(3), 480);
+    c.write_u32(c.arg32(4), 800); // width, height
+    c.set_ret32(0);
+}
+
+} // namespace
+
+namespace hle {
+void register_osp() {
+    register_handler("_ZN3Osp4Base6StringC1EPKw", str_ctor_wchar); // String(wchar_t const*)
+    register_handler("_ZN3Osp4Base6StringC2EPKw", str_ctor_wchar);
+    register_handler("_ZN3Osp4Base6StringC1EPKc", str_ctor_char); // String(char const*)
+    register_handler("_ZN3Osp4Base6StringC2EPKc", str_ctor_char);
+    register_handler("_ZN3Osp4Base6StringD1Ev", str_dtor); // ~String()
+    register_handler("_ZN3Osp4Base6StringD2Ev", str_dtor);
+
+    register_handler("_ZN3Osp4Base10Collection9ArrayListC1Ev", arraylist_ctor);
+    register_handler("_ZN3Osp4Base10Collection9ArrayListC2Ev", arraylist_ctor);
+    register_handler("_ZN3Osp4Base10Collection9ArrayList9ConstructEi", arraylist_construct);
+
+    // Application::Execute(Application*(*)(), IList const*, AppAttributeType)
+    register_handler("_ZN3Osp3App11Application7ExecuteEPFPS1_vEPKNS_4Base10Collection5IListENS0_16AppAttributeTypeE", app_execute);
+
+    // App + Ui::Controls::Form -- stub objects with a valid (no-op) vtable.
+    register_handler("_ZN3Osp3App11ApplicationC2Ev", stub_ctor); // Application()
+    register_handler("_ZN3Osp3App11ApplicationC1Ev", stub_ctor);
+    register_handler("_ZNK3Osp3App11Application11GetAppFrameEv", app_getappframe);
+    register_handler("_ZN3Osp2Ui8Controls4FormC1Ev", stub_ctor); // Form()
+    register_handler("_ZN3Osp2Ui8Controls4FormC2Ev", stub_ctor);
+    register_handler("_ZN3Osp2Ui8Controls4Form9ConstructEm", ret_ok); // Form::Construct(ulong)
+
+    // Container::AddControl(Control const&) -- also called directly (import).
+    register_handler("_ZN3Osp2Ui9Container10AddControlERKNS_7ControlE", ret_ok);
+
+    // Timer (Base::Runtime)
+    register_handler("_ZN3Osp4Base7Runtime5TimerC1Ev", stub_ctor); // Timer()
+    register_handler("_ZN3Osp4Base7Runtime5TimerC2Ev", stub_ctor);
+    register_handler("_ZN3Osp4Base7Runtime5Timer9ConstructERKNS1_19ITimerEventListenerE", timer_construct);
+    register_handler("_ZN3Osp4Base7Runtime5Timer5StartEi", timer_start);
+    register_handler("_ZN3Osp4Base7Runtime5Timer6CancelEv", ret_ok);
+
+    // Control::GetBounds(int&,int&,int&,int&) const -- viewport size for Draw()
+    register_handler("_ZNK3Osp2Ui7Control9GetBoundsERiS2_S2_S2_", control_getbounds);
+    // Form::SetOrientation(Orientation) -- FruitNinja requests LANDSCAPE; the
+    // engine does its own rotation, so this only affects input mapping: no-op.
+    register_handler("_ZN3Osp2Ui8Controls4Form14SetOrientationENS0_11OrientationE", ret_ok);
+
+    // PowerManager::SetScreenEventListener(IScreenEventListener&)
+    register_handler("_ZN3Osp6System12PowerManager22SetScreenEventListenerERNS_24IScreenEventListenerE", ret_ok);
+    register_handler("_ZN3Osp6System12PowerManager17KeepScreenOnStateEbb", ret_ok);
+    register_handler("_ZN3Osp6System11SettingInfo8GetValueERKNS_4Base6StringERb", settinginfo_getvalue_bool);
+
+    // Locales (report English/US)
+    register_handler("_ZN3Osp7Locales13LocaleManagerC1Ev", stub_ctor);
+    register_handler("_ZN3Osp7Locales13LocaleManagerC2Ev", stub_ctor);
+    register_handler("_ZN3Osp7Locales13LocaleManager9ConstructEv", ret_ok);
+    register_handler("_ZN3Osp7Locales13LocaleManagerD1Ev", ret_ok);
+    register_handler("_ZN3Osp7Locales13LocaleManager15GetSystemLocaleEv", locale_get_system);
+    register_handler("_ZNK3Osp7Locales6Locale15GetLanguageCodeEv", locale_lang);
+    register_handler("_ZNK3Osp7Locales6Locale14GetCountryCodeEv", locale_country);
+    register_handler("_ZN3Osp7Locales6LocaleD1Ev", ret_ok);
+
+    // Audio subsystem -- not needed for rendering; stub so init doesn't crash.
+    // (ByteBuffer is implemented for real in io.cpp; only AudioOut stubbed here.)
+    register_handler("_ZN3Osp5Media8AudioOutC1Ev", stub_ctor); // AudioOut()
+    register_handler("_ZN3Osp5Media8AudioOutC2Ev", stub_ctor);
+    register_handler("_ZN3Osp5Media8AudioOut9ConstructERKNS0_22IAudioOutEventListenerE", ret_ok);
+    register_handler("_ZN3Osp5Media8AudioOut7PrepareENS0_15AudioSampleTypeENS0_16AudioChannelTypeEi", ret_ok);
+    register_handler("_ZN3Osp5Media8AudioOut11WriteBufferERKNS_4Base10ByteBufferE", ret_ok);
+    register_handler("_ZN3Osp5Media8AudioOut5StartEv", ret_ok);
+    register_handler("_ZN3Osp5Media8AudioOut4StopEv", ret_ok);
+    register_handler("_ZN3Osp5Media8AudioOut9SetVolumeEi", ret_ok);
+}
+} // namespace hle

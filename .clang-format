@@ -1,0 +1,15 @@
+# Keep the existing compact style but require braces on control-statement bodies.
+BasedOnStyle: LLVM
+IndentWidth: 4
+ColumnLimit: 0
+InsertBraces: true
+AllowShortFunctionsOnASingleLine: All
+AllowShortBlocksOnASingleLine: Always
+AllowShortIfStatementsOnASingleLine: AllIfsAndElse
+AllowShortLoopsOnASingleLine: true
+AllowShortCaseLabelsOnASingleLine: true
+SpaceBeforeParens: ControlStatements
+KeepEmptyLinesAtTheStartOfBlocks: false
+PointerAlignment: Left
+ReferenceAlignment: Left
+DerivePointerAlignment: false

@@ -1,0 +1,49 @@
+cmake_minimum_required(VERSION 3.16)
+project(bada-hle CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# OpenGL (portable: libGL on Linux, opengl32 on Windows)
+set(OpenGL_GL_PREFERENCE GLVND)
+find_package(OpenGL REQUIRED)
+
+# SDL2 + Unicorn. Prefer CMake config packages (vcpkg / installed configs);
+# fall back to pkg-config (Linux, MSYS2). Set CMAKE_TOOLCHAIN_FILE to vcpkg on
+# Windows/MSVC, or install the -dev packages on Linux/MSYS2.
+find_package(SDL2 CONFIG QUIET)
+find_package(unicorn CONFIG QUIET)
+if(NOT SDL2_FOUND OR NOT unicorn_FOUND)
+    find_package(PkgConfig REQUIRED)
+    if(NOT SDL2_FOUND)
+        pkg_check_modules(SDL2 REQUIRED sdl2)
+    endif()
+    if(NOT unicorn_FOUND)
+        pkg_check_modules(UNICORN REQUIRED unicorn)
+    endif()
+endif()
+
+add_executable(bada-hle
+    src/main.cpp
+    src/elf_loader.cpp
+    src/cpu.cpp
+    src/hle/dispatch.cpp
+    src/hle/libc.cpp
+    src/hle/gl.cpp
+    src/hle/osp.cpp
+    src/hle/io.cpp
+    src/hle/stdcxx.cpp
+)
+
+target_include_directories(bada-hle PRIVATE src ${SDL2_INCLUDE_DIRS} ${UNICORN_INCLUDE_DIRS})
+target_link_directories(bada-hle PRIVATE ${SDL2_LIBRARY_DIRS} ${UNICORN_LIBRARY_DIRS})
+target_link_libraries(bada-hle PRIVATE
+    ${SDL2_LIBRARIES} ${UNICORN_LIBRARIES}
+    OpenGL::GL)
+
+if(MSVC)
+    target_compile_options(bada-hle PRIVATE /W3 /wd4101 /wd4244)
+else()
+    target_compile_options(bada-hle PRIVATE -g -O0 -Wall -Wno-unused-parameter)
+endif()
