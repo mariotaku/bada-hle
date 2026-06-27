@@ -10,9 +10,13 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
+#include "cpu.h"
+#include "elf_loader.h"
+#include "hle/dispatch.h"
 namespace fs = std::filesystem;
 
 // ---- stdin command interface (for scripted control: screenshots, quit) ----
@@ -99,8 +103,52 @@ void dump_texture(const std::string& arg) {
     }
 }
 
+// ---- touch injection via the Bada event path (FruitNinja) ----
+// We deliver touches exactly as bada would: by calling the app form's
+// ITouchEventListener overrides GlesForm::OnTouchPressed/Moved/Released(source,
+// currentPosition, touchInfo). The form's TransformTouchPos scales the Point
+// (device px -> logical) and forwards to Mortar::Touch; the only TouchEventInfo
+// method it calls is GetPointId() (an Osp import whose default HLE stub returns
+// 0 = a valid point id). Addresses are resolved by symbol name (see main()).
+enum TouchKind { TK_PRESSED = 0, TK_MOVED = 1, TK_RELEASED = 2 };
+
+uint32_t g_glesform = 0;                       // GlesForm `this` (from its ctor)
+uint32_t g_on[3] = {0, 0, 0};                  // OnTouchPressed/Moved/Released addrs
+uint32_t g_pt_obj = 0;                          // guest Osp::Graphics::Point (x@+4, y@+8)
+uint32_t g_ti_obj = 0;                          // guest TouchEventInfo (dummy)
+bool g_mouse_down = false;
+
+struct GestureStep {
+    int x, y, kind;
+};
+std::deque<GestureStep> g_gesture; // scripted multi-point gesture, one step/frame
+
+// Deliver one touch event through the bada listener. wx,wy are window pixels.
+void feed_touch(Cpu& cpu, SDL_Window* win, int kind, int wx, int wy) {
+    if (!g_glesform || !g_on[kind] || !g_pt_obj) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            printf("[touch] ignored: GlesForm/handlers not captured (non-FruitNinja?)\n");
+        }
+        return;
+    }
+    int ww = 800, wh = 480;
+    SDL_GetWindowSize(win, &ww, &wh);
+    // window px -> device px (800x480) -- TransformTouchPos applies the rest.
+    int dx = (int)((float)wx * 800.0f / (float)(ww ? ww : 800));
+    int dy = (int)((float)wy * 480.0f / (float)(wh ? wh : 480));
+    cpu.write_u32(g_pt_obj, 0);
+    cpu.write_u32(g_pt_obj + 4, (uint32_t)dx); // Osp::Graphics::Point.x (@+4)
+    cpu.write_u32(g_pt_obj + 8, (uint32_t)dy); // Osp::Graphics::Point.y (@+8)
+    cpu.write_u32(g_pt_obj + 12, 0);
+    uint32_t ret = 0;
+    // OnTouch*(this=form, source=form, &currentPosition, &touchInfo)
+    cpu.run_guest(g_on[kind], {g_glesform, g_glesform, g_pt_obj, g_ti_obj}, ret);
+}
+
 // Handle one command line; returns false if it asked to quit.
-bool handle_cmd(SDL_Window* win, std::string c) {
+bool handle_cmd(Cpu& cpu, SDL_Window* win, std::string c) {
     if (c.compare(0, 3, "\xEF\xBB\xBF") == 0) {
         c.erase(0, 3); // strip a leading UTF-8 BOM (some stdin writers emit one)
     }
@@ -118,6 +166,34 @@ bool handle_cmd(SDL_Window* win, std::string c) {
         save_screenshot(win, arg.empty() ? "screenshot.bmp" : arg);
     } else if (verb == "dumptex") {
         dump_texture(arg);
+    } else if (verb == "touch") {
+        // touch <down|move|up> <x> <y>  (single event, window pixels)
+        char sub[16] = {0};
+        int x = 0, y = 0;
+        if (sscanf(arg.c_str(), "%15s %d %d", sub, &x, &y) >= 1) {
+            int kind = strcmp(sub, "up") == 0     ? TK_RELEASED
+                       : strcmp(sub, "move") == 0 ? TK_MOVED
+                                                  : TK_PRESSED;
+            feed_touch(cpu, win, kind, x, y);
+        }
+    } else if (verb == "gesture") {
+        // gesture x0 y0 x1 y1 ...  -> press, moves..., release, one step/frame
+        std::vector<int> pts;
+        std::istringstream is(arg);
+        int v;
+        while (is >> v) {
+            pts.push_back(v);
+        }
+        size_t n = pts.size() / 2;
+        g_gesture.clear();
+        for (size_t i = 0; i < n; i++) {
+            int kind = (i == 0) ? TK_PRESSED : (i == n - 1) ? TK_RELEASED : TK_MOVED;
+            g_gesture.push_back({pts[2 * i], pts[2 * i + 1], kind});
+        }
+        if (n == 1) {
+            g_gesture.push_back({pts[0], pts[1], TK_RELEASED}); // single point = tap
+        }
+        printf("[touch] gesture queued: %zu point(s)\n", n);
     } else if (verb == "quit" || verb == "q") {
         return false;
     } else if (!verb.empty()) {
@@ -186,9 +262,6 @@ static std::string find_root(const std::string& exe) {
     }
     return exedir;
 }
-#include "cpu.h"
-#include "elf_loader.h"
-#include "hle/dispatch.h"
 
 // Bada device screen (Samsung Wave-class): 480x800 portrait. FruitNinja renders
 // 480x320 landscape, rotated 90 deg on-device. We open the real device size.
@@ -299,6 +372,29 @@ int main(int argc, char** argv) {
             c.set_ret32(out);
             return true;
         });
+        // Touch: resolve the bada listener entries by symbol name, capture the
+        // GlesForm instance from its ctor, and allocate the Point + TouchEventInfo
+        // arguments. Host mouse / scripted gestures then call OnTouch* (feed_touch).
+        g_on[TK_PRESSED] = img.resolve(
+            "_ZN8GlesForm14OnTouchPressedERKN3Osp2Ui7ControlERKNS0_8Graphics5PointERKNS1_14TouchEventInfoE");
+        g_on[TK_MOVED] = img.resolve(
+            "_ZN8GlesForm12OnTouchMovedERKN3Osp2Ui7ControlERKNS0_8Graphics5PointERKNS1_14TouchEventInfoE");
+        g_on[TK_RELEASED] = img.resolve(
+            "_ZN8GlesForm15OnTouchReleasedERKN3Osp2Ui7ControlERKNS0_8Graphics5PointERKNS1_14TouchEventInfoE");
+        g_pt_obj = cpu.alloc(16); // Osp::Graphics::Point (x@+4, y@+8)
+        g_ti_obj = cpu.alloc(16); // dummy TouchEventInfo (only GetPointId() is called)
+        uint32_t gctor = img.resolve("_ZN8GlesFormC1EP10FruitNinja");
+        if (gctor) {
+            cpu.patch(gctor, [](Cpu& c) -> bool {
+                if (!g_glesform) {
+                    g_glesform = c.reg(UC_ARM_REG_R0);
+                    printf("[touch] GlesForm @ 0x%x\n", g_glesform);
+                }
+                return false; // run the real ctor
+            });
+        }
+        printf("[touch] OnTouch P/M/R=0x%x/0x%x/0x%x ctor=0x%x\n", g_on[0], g_on[1], g_on[2],
+               gctor);
     }
 
     // ---- Run static constructors ----
@@ -355,11 +451,24 @@ int main(int argc, char** argv) {
             while (SDL_PollEvent(&ev)) {
                 if (ev.type == SDL_QUIT) {
                     running = false;
+                } else if (ev.type == SDL_MOUSEBUTTONDOWN && ev.button.button == SDL_BUTTON_LEFT) {
+                    g_mouse_down = true;
+                    feed_touch(cpu, win, TK_PRESSED, ev.button.x, ev.button.y);
+                } else if (ev.type == SDL_MOUSEMOTION && g_mouse_down) {
+                    feed_touch(cpu, win, TK_MOVED, ev.motion.x, ev.motion.y);
+                } else if (ev.type == SDL_MOUSEBUTTONUP && ev.button.button == SDL_BUTTON_LEFT) {
+                    g_mouse_down = false;
+                    feed_touch(cpu, win, TK_RELEASED, ev.button.x, ev.button.y);
                 }
             }
             std::string cmd;
             while (pop_cmd(cmd)) {
-                running = handle_cmd(win, cmd) && running;
+                running = handle_cmd(cpu, win, cmd) && running;
+            }
+            if (!g_gesture.empty()) { // play one scripted gesture step per frame
+                GestureStep st = g_gesture.front();
+                g_gesture.pop_front();
+                feed_touch(cpu, win, st.kind, st.x, st.y);
             }
             if (ote) { // OnTimerExpired self-arms the timer and calls Draw()
                 uint32_t rr = 0;
