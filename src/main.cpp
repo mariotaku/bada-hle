@@ -764,6 +764,7 @@ int main(int argc, char** argv) {
                 glClear(GL_COLOR_BUFFER_BIT);
                 SDL_GL_SwapWindow(win);
             }
+            hle::player_pump(cpu); // signal no-op video clips as ended (intro skip)
             if (++frames == 1) {
                 printf("[boot] first frame drawn\n");
             }
