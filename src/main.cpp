@@ -639,10 +639,13 @@ int main(int argc, char** argv) {
         if (const char* cp = getenv("BADA_CONTROL_PORT")) { // localhost TCP control server
             start_control_server(atoi(cp), control_exec);
         }
+        const uint32_t kFrameMs = 16; // ~60 fps target
         int frames = 0;
         uint32_t fps_t0 = SDL_GetTicks(); // window-title FPS counter
         int fps_frames = 0;
+        uint32_t busy_ms = 0; // accumulated per-frame work time (diag)
         for (bool running = true; running;) {
+            uint32_t frame_start = SDL_GetTicks();
             SDL_Event ev;
             while (SDL_PollEvent(&ev)) {
                 if (ev.type == SDL_QUIT) {
@@ -704,18 +707,25 @@ int main(int argc, char** argv) {
             if (++frames == 1) {
                 printf("[boot] first frame drawn\n");
             }
+            // Pace to ~60 fps: sleep only the time left in this frame's budget,
+            // not a flat 16 ms on top of the work (which capped us at ~45 fps).
+            uint32_t work = SDL_GetTicks() - frame_start;
+            busy_ms += work;
+            if (work < kFrameMs) {
+                SDL_Delay(kFrameMs - work);
+            }
             if (uint32_t dt = SDL_GetTicks() - fps_t0; ++fps_frames, dt >= 500) {
                 char title[256];
-                snprintf(title, sizeof title, "%s %dfps", base_title.c_str(),
-                         (int)(fps_frames * 1000.0 / dt + 0.5));
+                snprintf(title, sizeof title, "%s %dfps (%.1fms cpu)", base_title.c_str(),
+                         (int)(fps_frames * 1000.0 / dt + 0.5), (double)busy_ms / fps_frames);
                 SDL_SetWindowTitle(win, title);
                 fps_t0 += dt;
                 fps_frames = 0;
+                busy_ms = 0;
             }
             if (max_frames && frames >= max_frames) {
                 running = false;
             }
-            SDL_Delay(16);
         }
         printf("[boot] rendered %d frames\n", frames);
     }
