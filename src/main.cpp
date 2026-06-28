@@ -3,6 +3,7 @@
 #define SDL_MAIN_HANDLED
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_opengl.h>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -15,6 +16,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "control.h"
 #include "cpu.h"
 #include "elf_loader.h"
 #include "hle/dispatch.h"
@@ -45,12 +47,38 @@ bool pop_cmd(std::string& out) {
     return true;
 }
 
+// ---- control-server request marshaling ----
+// Commands from the TCP control server (control.cpp) must run on the main/GL
+// thread (they touch GL and re-enter the guest). The server thread enqueues a
+// request and blocks until the frame loop processes it, then gets the reply.
+struct CtlReq {
+    std::string cmd;
+    std::string reply;
+    bool done = false;
+    std::mutex m;
+    std::condition_variable cv;
+};
+std::deque<CtlReq*> g_ctl_q;
+std::mutex g_ctl_mtx;
+
+std::string control_exec(const std::string& cmd) { // runs on the server thread
+    CtlReq req;
+    req.cmd = cmd;
+    {
+        std::lock_guard<std::mutex> lk(g_ctl_mtx);
+        g_ctl_q.push_back(&req);
+    }
+    std::unique_lock<std::mutex> lk(req.m);
+    req.cv.wait(lk, [&] { return req.done; });
+    return req.reply;
+}
+
 // Read the on-screen (front) framebuffer and save it as a BMP via SDL.
-void save_screenshot(SDL_Window* win, const std::string& path) {
+std::string save_screenshot(SDL_Window* win, const std::string& path) {
     int w = 0, h = 0;
     SDL_GL_GetDrawableSize(win, &w, &h);
     if (w <= 0 || h <= 0) {
-        return;
+        return "no drawable";
     }
     std::vector<uint8_t> px((size_t)w * h * 4);
     glReadBuffer(GL_FRONT); // what's actually displayed (post-swap)
@@ -59,22 +87,22 @@ void save_screenshot(SDL_Window* win, const std::string& path) {
     glReadBuffer(GL_BACK);
     SDL_Surface* s = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ABGR8888);
     if (!s) {
-        printf("[shot] surface alloc failed: %s\n", SDL_GetError());
-        return;
+        return std::string("surface alloc failed: ") + SDL_GetError();
     }
     for (int y = 0; y < h; y++) { // GL origin is bottom-left -> flip to top-left
         memcpy((uint8_t*)s->pixels + (size_t)y * s->pitch,
                px.data() + (size_t)(h - 1 - y) * w * 4, (size_t)w * 4);
     }
-    printf(SDL_SaveBMP(s, path.c_str()) == 0 ? "[shot] saved %dx%d -> %s\n"
-                                             : "[shot] save FAILED %dx%d -> %s\n",
-           w, h, path.c_str());
+    bool ok = SDL_SaveBMP(s, path.c_str()) == 0;
     SDL_FreeSurface(s);
+    char buf[512];
+    snprintf(buf, sizeof buf, "%s %dx%d -> %s", ok ? "saved" : "save FAILED", w, h, path.c_str());
+    return buf;
 }
 
 // Read back a host texture object's level-0 image (as RGBA8) and save it as BMP.
 // Lets us tell whether a texture *uploaded* correctly vs. fails to *draw*.
-void dump_texture(const std::string& arg) {
+std::string dump_texture(const std::string& arg) {
     int id = atoi(arg.c_str());
     std::string path = "tex.bmp";
     if (auto sp = arg.find(' '); sp != std::string::npos) {
@@ -86,22 +114,25 @@ void dump_texture(const std::string& arg) {
     GLint w = 0, h = 0;
     glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
     glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &h);
+    char buf[512];
     if (w <= 0 || h <= 0) {
-        printf("[dumptex] tex %d has no level-0 image\n", id);
         glBindTexture(GL_TEXTURE_2D, (GLuint)prev);
-        return;
+        snprintf(buf, sizeof buf, "tex %d has no level-0 image", id);
+        return buf;
     }
     std::vector<uint8_t> px((size_t)w * h * 4);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
     glBindTexture(GL_TEXTURE_2D, (GLuint)prev);
     SDL_Surface* s = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ABGR8888);
-    if (s) {
-        memcpy(s->pixels, px.data(), px.size());
-        SDL_SaveBMP(s, path.c_str());
-        SDL_FreeSurface(s);
-        printf("[dumptex] tex %d %dx%d -> %s\n", id, w, h, path.c_str());
+    if (!s) {
+        return "surface alloc failed";
     }
+    memcpy(s->pixels, px.data(), px.size());
+    bool ok = SDL_SaveBMP(s, path.c_str()) == 0;
+    SDL_FreeSurface(s);
+    snprintf(buf, sizeof buf, "tex %d %dx%d -> %s%s", id, w, h, path.c_str(), ok ? "" : " (FAILED)");
+    return buf;
 }
 
 // ---- touch injection via the Bada event path (FruitNinja) ----
@@ -193,8 +224,21 @@ bool arg_trace_fn(Cpu& c) {
     return false; // let the real function run
 }
 
-// Handle one command line; returns false if it asked to quit.
-bool handle_cmd(Cpu& cpu, SDL_Window* win, std::string c) {
+uint32_t resolve_func(Cpu& cpu, const std::string& fn) {
+    if (fn.rfind("0x", 0) == 0 || fn.rfind("0X", 0) == 0) {
+        return (uint32_t)strtoul(fn.c_str(), nullptr, 16);
+    }
+    if (!cpu.img) {
+        return 0;
+    }
+    uint32_t a = cpu.img->resolve(fn);
+    return a ? a : cpu.img->resolve_contains(fn);
+}
+
+// Run one command line and return a reply string (sent to the control client and
+// echoed to the console for stdin). Sets quit=true if the command asked to exit.
+std::string run_command(Cpu& cpu, SDL_Window* win, std::string c, bool& quit) {
+    quit = false;
     if (c.compare(0, 3, "\xEF\xBB\xBF") == 0) {
         c.erase(0, 3); // strip a leading UTF-8 BOM (some stdin writers emit one)
     }
@@ -203,27 +247,31 @@ bool handle_cmd(Cpu& cpu, SDL_Window* win, std::string c) {
         c.erase(0, lead);
     }
     while (!c.empty() && (c.back() == '\r' || c.back() == ' ' || c.back() == '\t')) {
-        c.pop_back(); // strip trailing CR/space (Windows pipes keep \r)
+        c.pop_back();
     }
     size_t sp = c.find(' ');
     std::string verb = c.substr(0, sp);
     std::string arg = (sp == std::string::npos) ? "" : c.substr(sp + 1);
-    if (verb == "screenshot" || verb == "shot") {
-        save_screenshot(win, arg.empty() ? "screenshot.bmp" : arg);
+    char buf[256];
+
+    if (verb.empty()) {
+        return "";
+    } else if (verb == "screenshot" || verb == "shot") {
+        return save_screenshot(win, arg.empty() ? "screenshot.bmp" : arg);
     } else if (verb == "dumptex") {
-        dump_texture(arg);
+        return dump_texture(arg);
     } else if (verb == "touch") {
-        // touch <down|move|up> <x> <y>  (single event, window pixels)
         char sub[16] = {0};
         int x = 0, y = 0;
-        if (sscanf(arg.c_str(), "%15s %d %d", sub, &x, &y) >= 1) {
-            int kind = strcmp(sub, "up") == 0     ? TK_RELEASED
-                       : strcmp(sub, "move") == 0 ? TK_MOVED
-                                                  : TK_PRESSED;
-            feed_touch(cpu, win, kind, x, y);
+        if (sscanf(arg.c_str(), "%15s %d %d", sub, &x, &y) < 1) {
+            return "usage: touch down|move|up x y";
         }
+        int kind = strcmp(sub, "up") == 0     ? TK_RELEASED
+                   : strcmp(sub, "move") == 0 ? TK_MOVED
+                                              : TK_PRESSED;
+        feed_touch(cpu, win, kind, x, y);
+        return "ok";
     } else if (verb == "gesture") {
-        // gesture x0 y0 x1 y1 ...  -> press, moves..., release, one step/frame
         std::vector<int> pts;
         std::istringstream is(arg);
         int v;
@@ -239,35 +287,85 @@ bool handle_cmd(Cpu& cpu, SDL_Window* win, std::string c) {
         if (n == 1) {
             g_gesture.push_back({pts[0], pts[1], TK_RELEASED}); // single point = tap
         }
-        printf("[touch] gesture queued: %zu point(s)\n", n);
+        snprintf(buf, sizeof buf, "queued %zu point(s)", n);
+        return buf;
     } else if (verb == "args") {
-        // args <func-substring-or-0xADDR> <types> [count]
+        // args <func|0xADDR> <types> [count]
         char fn[192] = {0}, types[64] = {0};
         int count = 1;
-        if (sscanf(arg.c_str(), "%191s %63s %d", fn, types, &count) >= 2 && cpu.img) {
-            uint32_t addr = (fn[0] == '0' && (fn[1] == 'x' || fn[1] == 'X'))
-                                ? (uint32_t)strtoul(fn, nullptr, 16)
-                                : cpu.img->resolve(fn);
-            if (!addr && fn[0] != '0') {
-                addr = cpu.img->resolve_contains(fn);
-            }
-            if (!addr) {
-                printf("[args] function not found: %s\n", fn);
-            } else {
-                bool fresh = g_arg_traces.find(addr) == g_arg_traces.end();
-                g_arg_traces[addr] = {types, count};
-                if (fresh) {
-                    cpu.patch(addr, arg_trace_fn);
-                }
-                printf("[args] armed 0x%x types=%s count=%d\n", addr, types, count);
-            }
+        if (sscanf(arg.c_str(), "%191s %63s %d", fn, types, &count) < 2) {
+            return "usage: args <func|0xADDR> <types> [count]";
         }
+        uint32_t addr = resolve_func(cpu, fn);
+        if (!addr) {
+            return std::string("function not found: ") + fn;
+        }
+        bool fresh = g_arg_traces.find(addr) == g_arg_traces.end();
+        g_arg_traces[addr] = {types, count};
+        if (fresh) {
+            cpu.patch(addr, arg_trace_fn);
+        }
+        snprintf(buf, sizeof buf, "armed 0x%x types=%s count=%d", addr, types, count);
+        return buf;
+    } else if (verb == "peek") {
+        // peek <addr> <len>  -> hex
+        uint32_t addr = 0, len = 0;
+        if (sscanf(arg.c_str(), "%i %u", &addr, &len) != 2) {
+            return "usage: peek <addr> <len>";
+        }
+        if (len > 4096) {
+            len = 4096;
+        }
+        std::vector<uint8_t> b(len);
+        cpu.read_mem(addr, b.data(), len);
+        std::string out;
+        for (uint32_t i = 0; i < len; i++) {
+            snprintf(buf, sizeof buf, "%02x", b[i]);
+            out += buf;
+        }
+        return out;
+    } else if (verb == "poke") {
+        // poke <addr> <hexbytes>
+        char hx[8192] = {0};
+        uint32_t addr = 0;
+        if (sscanf(arg.c_str(), "%i %8191s", &addr, hx) != 2) {
+            return "usage: poke <addr> <hexbytes>";
+        }
+        std::vector<uint8_t> b;
+        for (size_t i = 0; hx[i] && hx[i + 1]; i += 2) {
+            unsigned byte = 0;
+            sscanf(hx + i, "%2x", &byte);
+            b.push_back((uint8_t)byte);
+        }
+        cpu.write_mem(addr, b.data(), (uint32_t)b.size());
+        snprintf(buf, sizeof buf, "wrote %zu byte(s) @ 0x%x", b.size(), addr);
+        return buf;
+    } else if (verb == "call") {
+        // call <func|0xADDR> [intarg ...]   (integer/pointer args only)
+        std::istringstream is(arg);
+        std::string fn;
+        is >> fn;
+        if (fn.empty()) {
+            return "usage: call <func|0xADDR> [intarg ...]";
+        }
+        uint32_t addr = resolve_func(cpu, fn);
+        if (!addr) {
+            return "function not found: " + fn;
+        }
+        std::vector<uint32_t> a;
+        std::string t;
+        while (is >> t) {
+            a.push_back((uint32_t)strtoul(t.c_str(), nullptr, 0));
+        }
+        uint32_t r = 0;
+        bool ok = cpu.run_guest(addr, a, r);
+        snprintf(buf, sizeof buf, "%s r0=0x%x (%d)", ok ? "ok" : "FAULT", r, (int)r);
+        return buf;
     } else if (verb == "quit" || verb == "q") {
-        return false;
-    } else if (!verb.empty()) {
-        printf("[cmd] unknown: %s\n", verb.c_str());
+        quit = true;
+        return "bye";
     }
-    return true;
+    return "unknown: " + verb;
 }
 } // namespace
 
@@ -513,6 +611,9 @@ int main(int argc, char** argv) {
         uint32_t ote = img.resolve_contains("14OnTimerExpiredE");
         printf("[boot] OnTimerExpired @ 0x%x -- entering frame loop\n", ote);
         std::thread(stdin_reader).detach(); // scriptable: "screenshot <path>" / "quit"
+        if (const char* cp = getenv("BADA_CONTROL_PORT")) { // localhost TCP control server
+            start_control_server(atoi(cp), control_exec);
+        }
         int frames = 0;
         for (bool running = true; running;) {
             SDL_Event ev;
@@ -530,8 +631,34 @@ int main(int argc, char** argv) {
                 }
             }
             std::string cmd;
-            while (pop_cmd(cmd)) {
-                running = handle_cmd(cpu, win, cmd) && running;
+            while (pop_cmd(cmd)) { // stdin commands
+                bool q = false;
+                std::string r = run_command(cpu, win, cmd, q);
+                if (!r.empty()) {
+                    printf("%s\n", r.c_str());
+                }
+                running = running && !q;
+            }
+            for (;;) { // control-server commands (run here, reply to the client)
+                CtlReq* req = nullptr;
+                {
+                    std::lock_guard<std::mutex> lk(g_ctl_mtx);
+                    if (!g_ctl_q.empty()) {
+                        req = g_ctl_q.front();
+                        g_ctl_q.pop_front();
+                    }
+                }
+                if (!req) {
+                    break;
+                }
+                bool q = false;
+                req->reply = run_command(cpu, win, req->cmd, q);
+                {
+                    std::lock_guard<std::mutex> lk(req->m);
+                    req->done = true;
+                }
+                req->cv.notify_one();
+                running = running && !q;
             }
             if (!g_gesture.empty()) { // play one scripted gesture step per frame
                 GestureStep st = g_gesture.front();

@@ -4,3 +4,5 @@ compile_commands.json
 /.idea/
 .mcp.json
 /tmp/
+__pycache__/
+*.pyc

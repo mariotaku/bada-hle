@@ -26,6 +26,7 @@ endif()
 
 add_executable(bada-hle
     src/main.cpp
+    src/control.cpp
     src/elf_loader.cpp
     src/cpu.cpp
     src/hle/dispatch.cpp
@@ -41,6 +42,10 @@ target_link_directories(bada-hle PRIVATE ${SDL2_LIBRARY_DIRS} ${UNICORN_LIBRARY_
 target_link_libraries(bada-hle PRIVATE
     ${SDL2_LIBRARIES} ${UNICORN_LIBRARIES}
     OpenGL::GL)
+
+if(WIN32)
+    target_link_libraries(bada-hle PRIVATE ws2_32) # control server sockets
+endif()
 
 if(MSVC)
     # NOMINMAX: stop <windows.h> (pulled in by SDL/GL) from defining min/max
