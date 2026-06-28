@@ -224,15 +224,18 @@ bool arg_trace_fn(Cpu& c) {
     return false; // let the real function run
 }
 
-uint32_t resolve_func(Cpu& cpu, const std::string& fn) {
-    if (fn.rfind("0x", 0) == 0 || fn.rfind("0X", 0) == 0) {
-        return (uint32_t)strtoul(fn.c_str(), nullptr, 16);
+// Resolve a target to a guest address: a literal (0xHEX or decimal, anything
+// starting with a digit) or a symbol -- exact match first (FUNC or data OBJECT),
+// then first FUNC whose mangled name contains the substring.
+uint32_t resolve_addr(Cpu& cpu, const std::string& tok) {
+    if (!tok.empty() && tok[0] >= '0' && tok[0] <= '9') {
+        return (uint32_t)strtoul(tok.c_str(), nullptr, 0); // 0x.. (hex) or decimal
     }
     if (!cpu.img) {
         return 0;
     }
-    uint32_t a = cpu.img->resolve(fn);
-    return a ? a : cpu.img->resolve_contains(fn);
+    uint32_t a = cpu.img->resolve(tok);
+    return a ? a : cpu.img->resolve_contains(tok);
 }
 
 // Run one command line and return a reply string (sent to the control client and
@@ -296,7 +299,7 @@ std::string run_command(Cpu& cpu, SDL_Window* win, std::string c, bool& quit) {
         if (sscanf(arg.c_str(), "%191s %63s %d", fn, types, &count) < 2) {
             return "usage: args <func|0xADDR> <types> [count]";
         }
-        uint32_t addr = resolve_func(cpu, fn);
+        uint32_t addr = resolve_addr(cpu, fn);
         if (!addr) {
             return std::string("function not found: ") + fn;
         }
@@ -308,10 +311,15 @@ std::string run_command(Cpu& cpu, SDL_Window* win, std::string c, bool& quit) {
         snprintf(buf, sizeof buf, "armed 0x%x types=%s count=%d", addr, types, count);
         return buf;
     } else if (verb == "peek") {
-        // peek <addr> <len>  -> hex
-        uint32_t addr = 0, len = 0;
-        if (sscanf(arg.c_str(), "%i %u", &addr, &len) != 2) {
-            return "usage: peek <addr> <len>";
+        // peek <addr|symbol> <len>  -> hex
+        char tok[192] = {0};
+        uint32_t len = 0;
+        if (sscanf(arg.c_str(), "%191s %u", tok, &len) != 2) {
+            return "usage: peek <addr|symbol> <len>";
+        }
+        uint32_t addr = resolve_addr(cpu, tok);
+        if (!addr) {
+            return std::string("not found: ") + tok;
         }
         if (len > 4096) {
             len = 4096;
@@ -325,11 +333,14 @@ std::string run_command(Cpu& cpu, SDL_Window* win, std::string c, bool& quit) {
         }
         return out;
     } else if (verb == "poke") {
-        // poke <addr> <hexbytes>
-        char hx[8192] = {0};
-        uint32_t addr = 0;
-        if (sscanf(arg.c_str(), "%i %8191s", &addr, hx) != 2) {
-            return "usage: poke <addr> <hexbytes>";
+        // poke <addr|symbol> <hexbytes>
+        char tok[192] = {0}, hx[8192] = {0};
+        if (sscanf(arg.c_str(), "%191s %8191s", tok, hx) != 2) {
+            return "usage: poke <addr|symbol> <hexbytes>";
+        }
+        uint32_t addr = resolve_addr(cpu, tok);
+        if (!addr) {
+            return std::string("not found: ") + tok;
         }
         std::vector<uint8_t> b;
         for (size_t i = 0; hx[i] && hx[i + 1]; i += 2) {
@@ -348,7 +359,7 @@ std::string run_command(Cpu& cpu, SDL_Window* win, std::string c, bool& quit) {
         if (fn.empty()) {
             return "usage: call <func|0xADDR> [intarg ...]";
         }
-        uint32_t addr = resolve_func(cpu, fn);
+        uint32_t addr = resolve_addr(cpu, fn);
         if (!addr) {
             return "function not found: " + fn;
         }

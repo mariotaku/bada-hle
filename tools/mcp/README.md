@@ -43,12 +43,13 @@ script; override with the `BADA_HLE_EXE` env var.
 | `screenshot()` | capture the current frame → inline PNG |
 | `tap(x, y)` / `gesture([x0,y0,...])` / `touch(kind,x,y)` | input (window pixels) |
 | `trace_args(func, types, count=1)` | print a function's args on its next calls |
-| `peek(addr, len)` / `poke(addr, hex)` | read/write guest memory |
+| `peek(addr, len)` / `poke(addr, hex)` | read/write guest memory (`addr` = 0xHEX, decimal, or symbol) |
 | `call(func, args=[])` | invoke a guest function (int/pointer args), returns r0 |
 | `command(line)` | send any raw control-protocol line |
 | `quit()` | exit + clean up |
 
-`func` is an exported-symbol substring (e.g. `OnTouchMoved`) or `0xADDR`.
+`func` (and `peek`/`poke`'s `addr`) is an exported-symbol substring (e.g.
+`OnTouchMoved`), `0xADDR`, or a decimal.
 `types` for `trace_args`: one char per argument — `i` int, `u` uint, `x`/`p` hex
 pointer, `f` float, `s` C-string, `b` bool (integer and float args counted
 independently, per the hard-float ABI).

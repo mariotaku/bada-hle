@@ -123,13 +123,15 @@ def trace_args(func: str, types: str, count: int = 1) -> str:
 
 @mcp.tool(annotations=RO)
 def peek(addr: str, length: int) -> str:
-    """Read `length` bytes of guest memory at `addr` (e.g. '0x80001000'); hex."""
+    """Read `length` bytes of guest memory; hex. `addr` is 0xHEX, a decimal, or
+    an exported symbol name/substring (e.g. 'GlesForm12OnTouchMoved')."""
     return _send(f"peek {addr} {length}")
 
 
 @mcp.tool(annotations=DESTRUCTIVE)
 def poke(addr: str, hexbytes: str) -> str:
-    """Write hex bytes (e.g. 'deadbeef') to guest memory at `addr`."""
+    """Write hex bytes (e.g. 'deadbeef') to guest memory. `addr` is 0xHEX, a
+    decimal, or an exported symbol name/substring."""
     return _send(f"poke {addr} {hexbytes}")
 
 
