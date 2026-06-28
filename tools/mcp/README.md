@@ -13,12 +13,12 @@ agent ──MCP(stdio)──▶ bada_hle_mcp.py ──TCP 127.0.0.1:PORT──�
 
 `bada-hle` itself only speaks a tiny newline line-protocol on the control port
 (the same commands it reads on stdin). The Python bridge wraps that as typed MCP
-tools and turns BMP screenshots into inline PNGs.
+tools and returns the PNG screenshots (encoded natively by the emulator) inline.
 
 ## Setup
 
 ```
-pip install "mcp[cli]" pillow
+pip install "mcp[cli]"
 ```
 
 Add to `.mcp.json` (already done in this repo):
@@ -43,6 +43,8 @@ script; override with the `BADA_HLE_EXE` env var.
 | `screenshot()` | capture the current frame → inline PNG |
 | `tap(x, y)` / `gesture([x0,y0,...])` / `touch(kind,x,y)` | input (window pixels) |
 | `trace_args(func, types, count=1)` | print a function's args on its next calls |
+| `trace_calls(enable, filter="")` | live-log every dispatched guest call (off to unregister) |
+| `resolve(symbol)` | resolve a symbol to its guest address (hex) — inverse of `peek` |
 | `peek(addr, len)` / `poke(addr, hex)` | read/write guest memory (`addr` = 0xHEX, decimal, or symbol) |
 | `call(func, args=[])` | invoke a guest function (int/pointer args), returns r0 |
 | `command(line)` | send any raw control-protocol line |

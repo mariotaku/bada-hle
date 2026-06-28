@@ -6,7 +6,7 @@ an agent can launch the HLE, drive touch/gestures, capture frames inline, trace
 function arguments, and peek/poke/call guest memory.
 
 Setup:
-    pip install "mcp[cli]" pillow
+    pip install "mcp[cli]"
     # then add to .mcp.json (see tools/mcp/README.md)
 
 The emulator is launched with BADA_CONTROL_PORT set; each tool opens a short-lived
@@ -22,7 +22,29 @@ import time
 from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import ToolAnnotations
 
-mcp = FastMCP("bada-hle")
+mcp = FastMCP(
+    "bada-hle",
+    # Server-level orientation sent on `initialize` -- helps an agent understand
+    # the toolset and typical workflow before inspecting individual tools.
+    instructions=(
+        "Drives bada-hle, a high-level emulator running a Samsung bada (ARM) app "
+        "(e.g. FruitNinja) in a live OpenGL window. Use it to run the app, "
+        "interact with it, observe what's on screen, and inspect/poke the guest.\n\n"
+        "Typical workflow:\n"
+        "1. launch(package_dir) -- or attach(port) if it's already running.\n"
+        "2. screenshot() -- see the current frame (returned inline); take one after "
+        "every interaction to confirm the result.\n"
+        "3. tap/gesture/touch -- drive input, in WINDOW PIXELS (origin top-left). "
+        "The window is the app's device resolution (e.g. 800x480 landscape).\n"
+        "4. resolve/peek/poke/call -- inspect guest memory and call functions; "
+        "addresses accept an exported symbol name/substring or 0xHEX, with an "
+        "optional +/-offset.\n"
+        "5. trace_args (one function) / trace_calls (all calls) -- log guest "
+        "activity to the emulator console.\n\n"
+        "Tool annotations mark read-only vs. destructive (memory writes, guest "
+        "calls, teardown). Prefer the typed tools; `command` is a raw escape hatch."
+    ),
+)
 
 # Advisory hints (a client may use them to auto-approve safe tools / warn on
 # risky ones). RO = observes only; RW = changes app state; DESTRUCTIVE = writes
@@ -84,12 +106,10 @@ def attach(port: int) -> str:
 @mcp.tool(annotations=RO)
 def screenshot() -> Image:
     """Capture the current frame and return it as an inline PNG."""
-    from PIL import Image as PILImage
-
-    bmp = os.path.join(tempfile.gettempdir(), "bada_shot.bmp")
-    _send(f"screenshot {bmp}")
-    png = os.path.splitext(bmp)[0] + ".png"
-    PILImage.open(bmp).save(png)
+    # The emulator encodes PNG natively (SDL2_image), so ask for it directly --
+    # no BMP->PNG conversion / Pillow dependency needed.
+    png = os.path.join(tempfile.gettempdir(), "bada_shot.png")
+    _send(f"screenshot {png}")
     return Image(path=png)
 
 
@@ -119,6 +139,28 @@ def trace_args(func: str, types: str, count: int = 1) -> str:
     0xADDR). `types` has one char per arg: i u x/p f s b (int/uint/hex/float/
     string/bool); integer and float args are counted independently."""
     return _send(f"args {func} {types} {count}")
+
+
+@mcp.tool(annotations=RO)
+def trace_calls(enable: bool, filter: str = "") -> str:
+    """Toggle a live trace of every dispatched guest call (the global form of
+    trace_args). When enabled, each call whose name contains `filter` (empty =
+    all) is logged to the emulator console as '[trace] <name>'. Call again with
+    enable=False to unregister; the reply reports how many calls were logged.
+    Note: the '[trace]' lines go to the emulator's console, not this reply."""
+    if not enable:
+        return _send("trace off")
+    return _send("trace on" + (f" {filter}" if filter else ""))
+
+
+@mcp.tool(annotations=RO)
+def resolve(symbol: str) -> str:
+    """Resolve a symbol to its guest address (hex). The inverse of `peek`: peek
+    reads the value at an address, this returns the address of `symbol` so you
+    can feed it to peek/poke/call/trace_args. `symbol` is an exported name or
+    substring (e.g. 'GlesForm12OnTouchMoved'), or 0xHEX/decimal, with an optional
+    +off/-off suffix (e.g. 'OnTouchMoved+0x4', '0x80001000+24')."""
+    return _send(f"addr {symbol}")
 
 
 @mcp.tool(annotations=RO)

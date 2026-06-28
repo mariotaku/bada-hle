@@ -2,7 +2,9 @@
 // require linking SDL2main and a WinMain shim). We call SDL_SetMainReady() below.
 #define SDL_MAIN_HANDLED
 #include <SDL2/SDL.h>
+#include <SDL2/SDL_image.h>
 #include <SDL2/SDL_opengl.h>
+#include <cctype>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -73,7 +75,28 @@ std::string control_exec(const std::string& cmd) { // runs on the server thread
     return req.reply;
 }
 
-// Read the on-screen (front) framebuffer and save it as a BMP via SDL.
+// Write a surface to disk, picking the encoder from the path's extension:
+//   .png -> IMG_SavePNG, .jpg/.jpeg -> IMG_SaveJPG (quality 90), else SDL_SaveBMP.
+// Returns 0 on success (matching SDL's convention). PNG/JPG come from SDL2_image.
+static int save_surface(SDL_Surface* s, const std::string& path) {
+    std::string ext;
+    if (auto dot = path.find_last_of('.'); dot != std::string::npos) {
+        ext = path.substr(dot + 1);
+        for (char& ch : ext) {
+            ch = (char)tolower((unsigned char)ch);
+        }
+    }
+    if (ext == "png") {
+        return IMG_SavePNG(s, path.c_str());
+    }
+    if (ext == "jpg" || ext == "jpeg") {
+        return IMG_SaveJPG(s, path.c_str(), 90);
+    }
+    return SDL_SaveBMP(s, path.c_str());
+}
+
+// Read the on-screen (front) framebuffer and save it. The output format follows
+// the path extension (.png/.jpg/.bmp); see save_surface.
 std::string save_screenshot(SDL_Window* win, const std::string& path) {
     int w = 0, h = 0;
     SDL_GL_GetDrawableSize(win, &w, &h);
@@ -93,7 +116,7 @@ std::string save_screenshot(SDL_Window* win, const std::string& path) {
         memcpy((uint8_t*)s->pixels + (size_t)y * s->pitch,
                px.data() + (size_t)(h - 1 - y) * w * 4, (size_t)w * 4);
     }
-    bool ok = SDL_SaveBMP(s, path.c_str()) == 0;
+    bool ok = save_surface(s, path) == 0;
     SDL_FreeSurface(s);
     char buf[512];
     snprintf(buf, sizeof buf, "%s %dx%d -> %s", ok ? "saved" : "save FAILED", w, h, path.c_str());
@@ -129,7 +152,7 @@ std::string dump_texture(const std::string& arg) {
         return "surface alloc failed";
     }
     memcpy(s->pixels, px.data(), px.size());
-    bool ok = SDL_SaveBMP(s, path.c_str()) == 0;
+    bool ok = save_surface(s, path) == 0;
     SDL_FreeSurface(s);
     snprintf(buf, sizeof buf, "tex %d %dx%d -> %s%s", id, w, h, path.c_str(), ok ? "" : " (FAILED)");
     return buf;
@@ -321,6 +344,42 @@ std::string run_command(Cpu& cpu, SDL_Window* win, std::string c, bool& quit) {
             cpu.patch(addr, arg_trace_fn);
         }
         snprintf(buf, sizeof buf, "armed 0x%x types=%s count=%d", addr, types, count);
+        return buf;
+    } else if (verb == "trace") {
+        // trace on [filter] | trace off  -- live-log every dispatched guest call
+        // whose name contains <filter> (empty = all). Global form of `args`;
+        // `trace off` unregisters it. Output is "[trace] <name>" on the console.
+        char sub[16] = {0}, filt[192] = {0};
+        int n = sscanf(arg.c_str(), "%15s %191s", sub, filt);
+        if (n >= 1 && strcmp(sub, "off") == 0) {
+            hle::set_trace(false, "");
+            snprintf(buf, sizeof buf, "trace off (%llu call(s) logged)",
+                     (unsigned long long)hle::trace_count());
+            return buf;
+        }
+        if (n >= 1 && strcmp(sub, "on") == 0) {
+            hle::set_trace(true, n >= 2 ? filt : "");
+            if (n >= 2) {
+                snprintf(buf, sizeof buf, "trace on filter=%s", filt);
+            } else {
+                snprintf(buf, sizeof buf, "trace on (all calls)");
+            }
+            return buf;
+        }
+        return "usage: trace on [filter] | trace off";
+    } else if (verb == "addr" || verb == "resolve") {
+        // addr <symbol|0xADDR>[+/-off]  -> resolved guest address (hex).
+        // The inverse of peek: peek reads the value AT an address, this finds
+        // the address of a symbol (so you can feed it to peek/poke/call/args).
+        char tok[192] = {0};
+        if (sscanf(arg.c_str(), "%191s", tok) != 1) {
+            return "usage: addr <symbol|0xADDR>[+/-off]";
+        }
+        uint32_t addr = resolve_addr(cpu, tok);
+        if (!addr) {
+            return std::string("not found: ") + tok;
+        }
+        snprintf(buf, sizeof buf, "0x%x", addr);
         return buf;
     } else if (verb == "peek") {
         // peek <addr|symbol> <len>  -> hex
@@ -598,8 +657,9 @@ int main(int argc, char** argv) {
     path[1] = 'm'; // != 'O' so OspMain takes the offset-44 branch
     path += appid; // 10-char AppId at offset 44 -> elf_hash must match
     path += "/Bin/app";
-    uint32_t str_addr = cpu.alloc(path.size() + 1);
-    cpu.write_mem(str_addr, path.c_str(), path.size() + 1);
+    uint32_t path_len = (uint32_t)(path.size() + 1); // small, fixed-form path
+    uint32_t str_addr = cpu.alloc(path_len);
+    cpu.write_mem(str_addr, path.c_str(), path_len);
     uint32_t argv_addr = cpu.alloc(8);
     cpu.write_u32(argv_addr, str_addr); // argv[0]
     cpu.write_u32(argv_addr + 4, 0);    // argv[1] = NULL

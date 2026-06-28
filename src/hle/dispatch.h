@@ -12,6 +12,12 @@ void init_dispatch(); // wires up libc/gl/osp tables
 void call(const std::string& name, Cpu& cpu);
 void dump_stats(); // viability report: call counts
 
+// Runtime call trace: when on, every dispatched guest symbol whose (mangled)
+// name contains `filter` is logged live to the console (empty filter = all).
+// The global, toggleable counterpart to the per-function `args` tracer.
+void set_trace(bool on, const std::string& filter);
+uint64_t trace_count(); // # of calls logged since the last set_trace(true, ...)
+
 // per-module registration
 void register_libc();
 void register_gl();
