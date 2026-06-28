@@ -241,6 +241,49 @@ void file_read(Cpu& c) {
     b.limit = n;
     c.set_ret32(0); // returns count? engine treats E_SUCCESS=0; report via buffer limit
 }
+// File::Read(void* buffer, int length) -> bytes read into the guest buffer.
+void file_read_raw(Cpu& c) {
+    auto fi = g_files.find(c.arg32(0));
+    uint32_t buf = c.arg32(1);
+    int len = (int)c.arg32(2);
+    if (fi == g_files.end() || len <= 0) {
+        c.set_ret32(0);
+        return;
+    }
+    File& f = fi->second;
+    size_t n = std::min((size_t)len, f.data.size() - f.pos);
+    if (n) {
+        c.write_mem(buf, &f.data[f.pos], (uint32_t)n);
+    }
+    f.pos += n;
+    c.set_ret32((uint32_t)n); // count of bytes read
+}
+// File::Seek(FileSeekPosition pos, long offset). pos: BEGIN=0, CUR=1, END=2.
+void file_seek(Cpu& c) {
+    auto fi = g_files.find(c.arg32(0));
+    if (fi == g_files.end()) {
+        c.set_ret32(0x80000000);
+        return;
+    }
+    File& f = fi->second;
+    int whence = (int)c.arg32(1);
+    long off = (int32_t)c.arg32(2);
+    long base = whence == 1 ? (long)f.pos : whence == 2 ? (long)f.data.size() : 0;
+    long np = base + off;
+    if (np < 0) {
+        np = 0;
+    }
+    if (np > (long)f.data.size()) {
+        np = (long)f.data.size();
+    }
+    f.pos = (size_t)np;
+    c.set_ret32(0);
+}
+// File::Tell() const -> current byte offset.
+void file_tell(Cpu& c) {
+    auto fi = g_files.find(c.arg32(0));
+    c.set_ret32(fi == g_files.end() ? 0 : (uint32_t)fi->second.pos);
+}
 void file_dtor(Cpu& c) {
     g_files.erase(c.arg32(0));
     c.set_ret32(0);
@@ -376,6 +419,9 @@ void register_io() {
     register_handler("_ZN3Osp2Io4FileD1Ev", file_dtor);
     register_handler("_ZN3Osp2Io4File9ConstructERKNS_4Base6StringES5_b", file_construct);
     register_handler("_ZN3Osp2Io4File4ReadERNS_4Base10ByteBufferE", file_read);
+    register_handler("_ZN3Osp2Io4File4ReadEPvi", file_read_raw);              // Read(void*, int)
+    register_handler("_ZN3Osp2Io4File4SeekENS0_16FileSeekPositionEl", file_seek);
+    register_handler("_ZNK3Osp2Io4File4TellEv", file_tell);
     register_handler("_ZN3Osp2Io4File13GetAttributesERKNS_4Base6StringERNS0_14FileAttributesE", file_getattributes);
     register_handler("_ZN3Osp2Io14FileAttributesC1Ev", fileattr_ctor);
     register_handler("_ZN3Osp2Io14FileAttributesD1Ev", file_dtor);

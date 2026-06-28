@@ -330,6 +330,15 @@ void h_floor(Cpu& c) { c.set_retf64(floor(c.argf64(0))); }
 void h_ceil(Cpu& c) { c.set_retf64(ceil(c.argf64(0))); }
 void h_pow(Cpu& c) { c.set_retf64(pow(c.argf64(0), c.argf64(1))); }
 void h_fmod(Cpu& c) { c.set_retf64(fmod(c.argf64(0), c.argf64(1))); }
+void h_sin(Cpu& c) { c.set_retf64(sin(c.argf64(0))); }
+void h_cos(Cpu& c) { c.set_retf64(cos(c.argf64(0))); }
+void h_asin(Cpu& c) { c.set_retf64(asin(c.argf64(0))); }
+void h_acos(Cpu& c) { c.set_retf64(acos(c.argf64(0))); }
+void h_atan(Cpu& c) { c.set_retf64(atan(c.argf64(0))); }
+void h_atan2(Cpu& c) { c.set_retf64(atan2(c.argf64(0), c.argf64(1))); }
+void h_exp(Cpu& c) { c.set_retf64(exp(c.argf64(0))); }
+void h_log(Cpu& c) { c.set_retf64(log(c.argf64(0))); }
+void h_log10(Cpu& c) { c.set_retf64(log10(c.argf64(0))); }
 
 // ---- __aeabi integer divide ----
 void h_idiv(Cpu& c) {
@@ -487,6 +496,15 @@ void register_libc() {
     register_handler("ceil", h_ceil);
     register_handler("pow", h_pow);
     register_handler("fmod", h_fmod);
+    register_handler("sin", h_sin);
+    register_handler("cos", h_cos);
+    register_handler("asin", h_asin);
+    register_handler("acos", h_acos);
+    register_handler("atan", h_atan);
+    register_handler("atan2", h_atan2);
+    register_handler("exp", h_exp);
+    register_handler("log", h_log);
+    register_handler("log10", h_log10);
 
     register_handler("__aeabi_idiv", h_idiv);
     register_handler("__aeabi_uidiv", h_uidiv);

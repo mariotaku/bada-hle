@@ -1,5 +1,6 @@
 #include "cpu.h"
 #include "dispatch.h"
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
@@ -105,7 +106,22 @@ void stub_ctor(Cpu& c) {
     }
     c.set_ret32(o);
 }
-void ret_ok(Cpu& c) { c.set_ret32(0); } // E_SUCCESS
+void ret_ok(Cpu& c) { c.set_ret32(0); }   // E_SUCCESS
+void ret_true(Cpu& c) { c.set_ret32(1); } // bool true
+
+// SystemTime::GetTicks(long long& out) -- monotonic ms since start (static, so
+// r0 = &out). Apps drive animation/physics off this; a frozen 0 stalls them.
+void systemtime_getticks(Cpu& c) {
+    static const auto t0 = std::chrono::steady_clock::now();
+    int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - t0)
+                     .count();
+    uint32_t out = c.arg32(0);
+    if (out) {
+        c.write_mem(out, &ms, 8);
+    }
+    c.set_ret32(0);
+}
 
 // Application::GetAppFrame() -> IAppFrame whose GetFrame() (vtable slot 9) returns
 // a Frame (Container). Frame::AddControl (slot 24) and AppFrame's other slots fall
@@ -222,6 +238,21 @@ void register_osp() {
     // Form::SetOrientation(Orientation) -- FruitNinja requests LANDSCAPE; the
     // engine does its own rotation, so this only affects input mapping: no-op.
     register_handler("_ZN3Osp2Ui8Controls4Form14SetOrientationENS0_11OrientationE", ret_ok);
+
+    // Osp::Ui::Touch + Control touch-listener APIs (Asphalt 5 registers a Touch
+    // listener and requires multipoint; FruitNinja drives touch via the GlesForm
+    // listener instead, so these went unimplemented). Report multipoint enabled
+    // so apps that check it don't bail out of init.
+    register_handler("_ZN3Osp2Ui5TouchC1Ev", stub_ctor); // Touch()
+    register_handler("_ZN3Osp2Ui5TouchC2Ev", stub_ctor);
+    register_handler("_ZN3Osp2Ui7Control21AddTouchEventListenerERKNS0_19ITouchEventListenerE", ret_ok);
+    register_handler("_ZN3Osp2Ui5Touch20SetMultipointEnabledERKNS0_7ControlEb", ret_ok);
+    register_handler("_ZNK3Osp2Ui5Touch19IsMultipointEnabledERKNS0_7ControlE", ret_true);
+
+    // SystemTime ticks (animation/physics clock) and Thread::Sleep (frame pacing
+    // is handled by the host loop, so sleeping is a no-op).
+    register_handler("_ZN3Osp6System10SystemTime8GetTicksERx", systemtime_getticks);
+    register_handler("_ZN3Osp4Base7Runtime6Thread5SleepEl", ret_ok);
 
     // PowerManager::SetScreenEventListener(IScreenEventListener&)
     register_handler("_ZN3Osp6System12PowerManager22SetScreenEventListenerERNS_24IScreenEventListenerE", ret_ok);
