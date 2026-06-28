@@ -18,6 +18,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <cxxopts.hpp>
+#include <pugixml.hpp>
 #include "control.h"
 #include "cpu.h"
 #include "elf_loader.h"
@@ -464,28 +466,19 @@ static std::string find_exe(const std::string& binDir) {
 
 // Read the AppId from the package manifest (Info/Appinfo.sys: AppId="...";
 // Info/manifest.xml: <Id>...</Id>).
+// Read the package AppId from the Info/ metadata via a real XML parser. Sources,
+// in priority order: Appinfo.sys (<Application AppId="...">), manifest.xml
+// (<Manifest><Id>...</Id>). Returns "" if none parse / lack an id.
 static std::string read_appid(const std::string& root) {
-    for (const char* rel : {"/Info/Appinfo.sys", "/Info/manifest.xml", "/Info/application.xml"}) {
-        std::ifstream f(root + rel);
-        if (!f) {
-            continue;
+    pugi::xml_document doc;
+    if (doc.load_file((root + "/Info/Appinfo.sys").c_str())) {
+        if (auto id = doc.child("Application").attribute("AppId")) {
+            return id.value();
         }
-        std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        auto p = s.find("AppId=\"");
-        if (p != std::string::npos) {
-            p += 7;
-            auto q = s.find('"', p);
-            if (q != std::string::npos) {
-                return s.substr(p, q - p);
-            }
-        }
-        p = s.find("<Id>");
-        if (p != std::string::npos) {
-            p += 4;
-            auto q = s.find("</Id>", p);
-            if (q != std::string::npos) {
-                return s.substr(p, q - p);
-            }
+    }
+    if (doc.load_file((root + "/Info/manifest.xml").c_str())) {
+        if (auto id = doc.child("Manifest").child("Id")) {
+            return id.child_value();
         }
     }
     return "";
@@ -518,16 +511,48 @@ static const int DEV_H = 800;
 
 int main(int argc, char** argv) {
     setbuf(stdout, nullptr); // unbuffered so piped logs appear immediately
-    // Usage: bada-hle <app-dir-or-exe> [AppId] [maxFrames]
+    // CLI: bada-hle <app-dir-or-exe> [AppId] [maxFrames] [--locale xx[_CC]]
     //   <app-dir>  : a bada package directory (has Signature.xml) -> resolves the
     //                exe (Bin/*.exe) and AppId (Info/Appinfo.sys) automatically.
     //   <exe>      : a bare .exe (e.g. the GlesCube sample, no package).
-    if (argc < 2) {
-        printf("usage: %s <app-dir-or-exe> [AppId] [maxFrames]\n", argv[0]);
+    // AppId/maxFrames stay positional for back-compat; --app-id/--max-frames also
+    // work. --locale (or env BADA_LOCALE) overrides the reported system language.
+    cxxopts::Options opts("bada-hle", "Samsung bada high-level emulator");
+    opts.add_options()                                                                    //
+        ("input", "bada package dir or bare .exe", cxxopts::value<std::string>())          //
+        ("a,app-id", "AppId override", cxxopts::value<std::string>()->default_value(""))   //
+        ("f,max-frames", "stop after N frames (0 = run until window close)",
+         cxxopts::value<int>()->default_value("0"))                                        //
+        ("l,locale", "system locale override, e.g. fre or fre_FR (or env BADA_LOCALE)",
+         cxxopts::value<std::string>()->default_value(""))   //
+        ("h,help", "show this help");
+    opts.parse_positional({"input", "app-id", "max-frames"});
+    opts.positional_help("<app-dir-or-exe> [AppId] [maxFrames]");
+
+    std::string input, appid, locale;
+    int max_frames = 0;
+    try {
+        auto res = opts.parse(argc, argv);
+        if (res.count("help") || !res.count("input")) {
+            printf("%s\n", opts.help().c_str());
+            return res.count("help") ? 0 : 2;
+        }
+        input = res["input"].as<std::string>();
+        appid = res["app-id"].as<std::string>();
+        max_frames = res["max-frames"].as<int>();
+        locale = res["locale"].as<std::string>();
+    } catch (const std::exception& e) {
+        printf("arg error: %s\n%s\n", e.what(), opts.help().c_str());
         return 2;
     }
-    std::string input = argv[1];
-    std::string exe, root, appid;
+    if (locale.empty()) {
+        if (const char* e = getenv("BADA_LOCALE")) {
+            locale = e;
+        }
+    }
+    hle::set_locale(locale); // no-op when empty -> keeps the eng/US default
+
+    std::string exe, root;
     std::error_code dec;
     if (fs::is_directory(input, dec)) {
         root = input;
@@ -539,18 +564,16 @@ int main(int argc, char** argv) {
             printf("no .exe found in %s/Bin\n", root.c_str());
             return 1;
         }
-        appid = read_appid(root);
+        if (appid.empty()) {
+            appid = read_appid(root);
+        }
     } else {
         exe = input;
         root = find_root(exe);
     }
-    if (argc > 2 && argv[2][0]) {
-        appid = argv[2]; // AppId override
-    }
     if (appid.empty()) {
         appid = "52469ud106";
     }
-    int max_frames = (argc > 3) ? atoi(argv[3]) : 0; // 0 = infinite (run until window close)
     printf("[boot] exe=%s\n[boot] package=%s AppId=%s frames=%s\n", exe.c_str(), root.c_str(),
            appid.c_str(), max_frames ? std::to_string(max_frames).c_str() : "infinite");
 

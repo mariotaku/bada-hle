@@ -28,6 +28,20 @@ if(NOT SDL2_FOUND OR NOT SDL2_image_FOUND OR NOT unicorn_FOUND)
     endif()
 endif()
 
+# pugixml (package-manifest XML) + cxxopts (CLI parsing). Both vcpkg/CONFIG with a
+# pkg-config fallback for Linux/MSYS2.
+find_package(pugixml CONFIG QUIET)
+find_package(cxxopts CONFIG QUIET)
+if(NOT pugixml_FOUND OR NOT cxxopts_FOUND)
+    find_package(PkgConfig REQUIRED)
+    if(NOT pugixml_FOUND)
+        pkg_check_modules(PUGIXML REQUIRED pugixml)
+    endif()
+    if(NOT cxxopts_FOUND)
+        pkg_check_modules(CXXOPTS REQUIRED cxxopts)
+    endif()
+endif()
+
 add_executable(bada-hle
     src/main.cpp
     src/control.cpp
@@ -53,6 +67,20 @@ if(SDL2_image_FOUND)
     target_link_libraries(bada-hle PRIVATE SDL2_image::SDL2_image)
 else()
     target_link_libraries(bada-hle PRIVATE ${SDL2_IMAGE_LIBRARIES})
+endif()
+
+# pugixml + cxxopts: imported targets via CONFIG, variables via pkg-config.
+if(pugixml_FOUND)
+    target_link_libraries(bada-hle PRIVATE pugixml::pugixml)
+else()
+    target_include_directories(bada-hle PRIVATE ${PUGIXML_INCLUDE_DIRS})
+    target_link_directories(bada-hle PRIVATE ${PUGIXML_LIBRARY_DIRS})
+    target_link_libraries(bada-hle PRIVATE ${PUGIXML_LIBRARIES})
+endif()
+if(cxxopts_FOUND)
+    target_link_libraries(bada-hle PRIVATE cxxopts::cxxopts)
+else()
+    target_include_directories(bada-hle PRIVATE ${CXXOPTS_INCLUDE_DIRS})
 endif()
 
 if(WIN32)

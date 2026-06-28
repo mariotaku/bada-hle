@@ -1,9 +1,11 @@
 #include "cpu.h"
 #include "dispatch.h"
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <map>
+#include <string>
 #include <vector>
 
 // Osp framework HLE. Most of the 108 Osp::* methods still fall through to the
@@ -23,7 +25,7 @@ constexpr uint32_t STR_VPTR = 0, STR_CAP = 4, STR_LEN = 8, STR_PVAL = 12;
 // Build a String object at `obj` from a UTF-16 array of `len` mchars (without
 // the terminator) already gathered host-side.
 void string_construct(Cpu& c, uint32_t obj, const std::vector<uint16_t>& u16) {
-    uint32_t len = u16.size();
+    uint32_t len = (uint32_t)u16.size();
     uint32_t cap = len < 16 ? 16 : len + 1;
     uint32_t buf = c.alloc(cap * 2, 2);
     if (len) {
@@ -44,7 +46,7 @@ void str_ctor_wchar(Cpu& c) {
     if (src) {
         for (;;) {
             uint16_t ch;
-            c.read_mem(src + u16.size() * 2, &ch, 2);
+            c.read_mem(src + (uint32_t)u16.size() * 2, &ch, 2);
             if (!ch) {
                 break;
             }
@@ -219,16 +221,17 @@ void app_getappframe(Cpu& c) {
     c.set_ret32(g_appframe);
 }
 
-// Build an Osp::Base::String (vptr/cap/len/mchar*) at `obj` from ASCII.
-void build_string(Cpu& c, uint32_t obj, const char* s) {
-    std::vector<uint16_t> u16;
-    for (const char* p = s; *p; p++) {
-        u16.push_back((uint8_t)*p);
-    }
-    string_construct(c, obj, u16);
-}
+// --- System / Locales (language detection) ---
+// Osp::Locales::Locale::GetLanguageCode()/GetCountryCode() return *enum values*
+// (Osp::Locales::LanguageCode / CountryCode), NOT strings -- apps switch on the
+// int (e.g. FruitNinja: GetLanguageCode()==0x88 -> French). The reported locale
+// defaults to English/US; hle::set_locale overrides it (from --locale / env).
+// `g_locale_*_str` is just for logging.
+int g_locale_lang_enum = 0x7a;    // LANGUAGE_ENG
+int g_locale_country_enum = 0xe1; // COUNTRY_US
+std::string g_locale_lang = "eng";
+std::string g_locale_country = "US";
 
-// --- System / Locales (language detection -> report English/US) ---
 // SettingInfo::GetValue(String key, bool& out) -> write false (e.g. SilentMode off)
 void settinginfo_getvalue_bool(Cpu& c) {
     c.write_u32(c.arg32(1), 0);
@@ -240,17 +243,10 @@ void locale_get_system(Cpu& c) {
     c.write_u32(ret, c.noop_vtable());
     c.set_ret32(ret);
 }
-// Locale::GetLanguageCode()/GetCountryCode() const -> String by value (sret)
-void locale_lang(Cpu& c) {
-    uint32_t ret = c.arg32(0);
-    build_string(c, ret, "eng");
-    c.set_ret32(ret);
-}
-void locale_country(Cpu& c) {
-    uint32_t ret = c.arg32(0);
-    build_string(c, ret, "US");
-    c.set_ret32(ret);
-}
+// Locale::GetLanguageCode()/GetCountryCode() const -> LanguageCode/CountryCode
+// enum value in r0 (this scalar return, not the sret String form).
+void locale_lang(Cpu& c) { c.set_ret32((uint32_t)g_locale_lang_enum); }
+void locale_country(Cpu& c) { c.set_ret32((uint32_t)g_locale_country_enum); }
 
 // --- Timer: host drives OnTimerExpired; Construct stashes the timer, Start arms it ---
 void timer_construct(Cpu& c) {
@@ -374,6 +370,60 @@ void register_osp() {
     register_handler("_ZN3Osp5Media8AudioOut5StartEv", ret_ok);
     register_handler("_ZN3Osp5Media8AudioOut4StopEv", ret_ok);
     register_handler("_ZN3Osp5Media8AudioOut9SetVolumeEi", ret_ok);
+}
+
+// Override the system locale reported to the guest (from --locale / BADA_LOCALE).
+// `spec` is "lang" or "lang_COUNTRY" / "lang-COUNTRY". The language part accepts
+// either bada's 3-letter ISO 639-2 code (e.g. "fre") or a 2-letter ISO 639-1 code
+// (e.g. "fr"), which is mapped to 3-letter. Empty spec leaves the default.
+void set_locale(const std::string& spec) {
+    if (spec.empty()) {
+        return;
+    }
+    std::string lang = spec, country;
+    if (auto sep = spec.find_first_of("_-"); sep != std::string::npos) {
+        lang = spec.substr(0, sep);
+        country = spec.substr(sep + 1);
+    }
+    for (char& ch : lang) {
+        ch = (char)tolower((unsigned char)ch);
+    }
+    static const std::map<std::string, std::string> iso2to3 = {
+        {"en", "eng"}, {"fr", "fre"}, {"de", "ger"}, {"es", "spa"}, {"it", "ita"},
+        {"pt", "por"}, {"nl", "dut"}, {"ru", "rus"}, {"ja", "jpn"}, {"ko", "kor"},
+        {"zh", "chi"}, {"pl", "pol"}, {"sv", "swe"}, {"da", "dan"}, {"no", "nor"},
+        {"fi", "fin"}, {"tr", "tur"}, {"ar", "ara"}, {"el", "gre"}, {"cs", "cze"},
+        {"hu", "hun"}, {"th", "tha"}, {"id", "ind"}, {"vi", "vie"}, {"nb", "nor"}};
+    if (lang.size() == 2) {
+        if (auto it = iso2to3.find(lang); it != iso2to3.end()) {
+            lang = it->second;
+        }
+    }
+    g_locale_lang = lang;
+    if (!country.empty()) {
+        for (char& ch : country) {
+            ch = (char)toupper((unsigned char)ch);
+        }
+        g_locale_country = country;
+    }
+    // Map to the bada Osp::Locales::LanguageCode / CountryCode enum values that
+    // GetLanguageCode()/GetCountryCode() return. Derived from FruitNinja's switch
+    // (the enum is alphabetical ISO 639-2); unmapped codes fall back to English/US.
+    static const std::map<std::string, int> kLang = {
+        {"ara", 0x14}, {"deu", 0x60}, {"ger", 0xcf}, {"eng", 0x7a}, {"fre", 0x88},
+        {"fra", 0x88}, {"ita", 0x95}, {"jpn", 0xc9}, {"kor", 0xcc}, {"rus", 0xe6},
+        {"pol", 0x159}, {"chi", 0x15b}, {"zho", 0x15b}, {"spa", 0x190}, {"por", 0x16a}};
+    static const std::map<std::string, int> kCountry = {
+        {"US", 0xe1}, {"GB", 0x4e}, {"FR", 0x4e}, {"DE", 0x3b}, {"CN", 0x1e},
+        {"TW", 0xc6}, {"BR", 0xc6}, {"ES", 0x3b}};
+    if (auto it = kLang.find(g_locale_lang); it != kLang.end()) {
+        g_locale_lang_enum = it->second;
+    }
+    if (auto it = kCountry.find(g_locale_country); it != kCountry.end()) {
+        g_locale_country_enum = it->second;
+    }
+    printf("[locale] language=%s(%d) country=%s(%d)\n", g_locale_lang.c_str(), g_locale_lang_enum,
+           g_locale_country.c_str(), g_locale_country_enum);
 }
 
 // Per frame (main/GL thread): once a no-op clip has "played" for kClipMs, fire

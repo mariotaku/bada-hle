@@ -24,6 +24,7 @@ void register_gl();
 void register_osp();
 void register_io();
 void register_stdcxx();
+void set_locale(const std::string& spec); // override reported system locale (--locale / BADA_LOCALE)
 
 // Per-frame pump (osp.cpp): fires the video player's OnPlayerEndOfClip listener
 // once a no-op clip has elapsed, so apps advance past intro movies. Needs a Cpu&
