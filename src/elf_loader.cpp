@@ -35,6 +35,25 @@ uint32_t ElfImage::resolve(const std::string& name) const {
     return 0;
 }
 
+std::string ElfImage::nearest_symbol(uint32_t addr, uint32_t* off) const {
+    const Sym* best = nullptr;
+    uint32_t best_v = 0;
+    for (auto& s : dynsyms) {
+        if (s.shndx == SHN_UNDEF || s.type != STT_FUNC) {
+            continue;
+        }
+        uint32_t v = s.value & ~1u; // drop the Thumb bit
+        if (v && v <= addr && (!best || v > best_v)) {
+            best = &s;
+            best_v = v;
+        }
+    }
+    if (off) {
+        *off = best ? addr - best_v : 0;
+    }
+    return best ? best->name : std::string();
+}
+
 uint32_t ElfImage::resolve_contains(const std::string& substr) const {
     // Skip non-virtual thunks (_ZThn..., _ZTv...): those adjust `this` for a
     // secondary base. We want the real method and pass the most-derived pointer.

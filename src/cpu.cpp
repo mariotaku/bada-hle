@@ -221,7 +221,13 @@ bool Cpu::run_guest(uint32_t addr, const std::vector<uint32_t>& args, uint32_t& 
     if (e) {
         uint32_t pc;
         uc_reg_read(uc, UC_ARM_REG_PC, &pc);
-        printf("[cpu] emu stopped at pc=0x%x: %s\n", pc, uc_strerror(e));
+        uint32_t poff = 0;
+        std::string pn = img ? img->nearest_symbol(pc, &poff) : std::string();
+        printf("[cpu] emu stopped at pc=0x%x", pc);
+        if (!pn.empty()) {
+            printf(" (%s+0x%x)", hle::demangle(pn).c_str(), poff);
+        }
+        printf(": %s\n", uc_strerror(e));
         static const int rr[] = {UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2,
                                  UC_ARM_REG_R3, UC_ARM_REG_R4, UC_ARM_REG_R5, UC_ARM_REG_R6,
                                  UC_ARM_REG_R7, UC_ARM_REG_SP, UC_ARM_REG_LR};
@@ -290,15 +296,18 @@ void Cpu::patch(uint32_t addr, PatchFn fn) {
 
 void Cpu::print_backtrace(const char* tag) {
     uint32_t sp = reg(UC_ARM_REG_SP);
-    printf("[cpu]  %s:", tag);
+    printf("[cpu]  %s:\n", tag);
+    // Scan the stack for words that land inside a known FUNC (likely return
+    // addresses) and name them. Generic across binaries (no hardcoded range).
     for (uint32_t a = sp, n = 0; a < guest::STACK_TOP && n < 12; a += 4) {
         uint32_t t = read_u32(a) & ~1u;
-        if (t >= 0x106d18 && t < 0x270000) {
-            printf(" 0x%x", t);
+        uint32_t off = 0;
+        std::string nm = img ? img->nearest_symbol(t, &off) : std::string();
+        if (!nm.empty() && off < 0x8000) {
+            printf("[cpu]    0x%-8x %s+0x%x\n", t, hle::demangle(nm).c_str(), off);
             n++;
         }
     }
-    printf("\n");
 }
 
 uint32_t Cpu::reg(int r) {

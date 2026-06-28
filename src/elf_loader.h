@@ -49,4 +49,7 @@ struct ElfImage {
     const std::string& sym_name(uint32_t idx) const;
     uint32_t resolve(const std::string& name) const;            // defined symbol -> guest addr (0 if none)
     uint32_t resolve_contains(const std::string& substr) const; // first defined FUNC whose name contains substr
+    // Nearest defined FUNC at or below `addr` (for backtraces). Empty if none;
+    // sets *off to addr - symbol value.
+    std::string nearest_symbol(uint32_t addr, uint32_t* off = nullptr) const;
 };
