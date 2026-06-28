@@ -224,18 +224,30 @@ bool arg_trace_fn(Cpu& c) {
     return false; // let the real function run
 }
 
-// Resolve a target to a guest address: a literal (0xHEX or decimal, anything
-// starting with a digit) or a symbol -- exact match first (FUNC or data OBJECT),
-// then first FUNC whose mangled name contains the substring.
+// Resolve a target to a guest address. The base is a literal (0xHEX or decimal,
+// anything starting with a digit) or a symbol -- exact match first (FUNC or data
+// OBJECT), then first FUNC whose mangled name contains the substring. An optional
+// "+off" or "-off" suffix (hex or decimal) is added, e.g. "OnTouchMoved+0x4" or
+// "0x80001000+24". Returns 0 if the base can't be resolved.
 uint32_t resolve_addr(Cpu& cpu, const std::string& tok) {
-    if (!tok.empty() && tok[0] >= '0' && tok[0] <= '9') {
-        return (uint32_t)strtoul(tok.c_str(), nullptr, 0); // 0x.. (hex) or decimal
+    std::string base = tok;
+    long long off = 0;
+    size_t op = tok.find_first_of("+-");
+    if (op != std::string::npos && op > 0) {
+        base = tok.substr(0, op);
+        long long mag = strtoll(tok.c_str() + op + 1, nullptr, 0);
+        off = (tok[op] == '-') ? -mag : mag;
     }
-    if (!cpu.img) {
-        return 0;
+    uint32_t a = 0;
+    if (!base.empty() && base[0] >= '0' && base[0] <= '9') {
+        a = (uint32_t)strtoul(base.c_str(), nullptr, 0); // 0x.. (hex) or decimal
+    } else if (cpu.img) {
+        a = cpu.img->resolve(base);
+        if (!a) {
+            a = cpu.img->resolve_contains(base);
+        }
     }
-    uint32_t a = cpu.img->resolve(tok);
-    return a ? a : cpu.img->resolve_contains(tok);
+    return a ? (uint32_t)((long long)a + off) : 0;
 }
 
 // Run one command line and return a reply string (sent to the control client and

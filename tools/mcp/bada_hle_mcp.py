@@ -124,7 +124,8 @@ def trace_args(func: str, types: str, count: int = 1) -> str:
 @mcp.tool(annotations=RO)
 def peek(addr: str, length: int) -> str:
     """Read `length` bytes of guest memory; hex. `addr` is 0xHEX, a decimal, or
-    an exported symbol name/substring (e.g. 'GlesForm12OnTouchMoved')."""
+    an exported symbol name/substring (e.g. 'GlesForm12OnTouchMoved'), with an
+    optional +off/-off suffix (e.g. 'OnTouchMoved+0x4', '0x80001000+24')."""
     return _send(f"peek {addr} {length}")
 
 

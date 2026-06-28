@@ -49,7 +49,8 @@ script; override with the `BADA_HLE_EXE` env var.
 | `quit()` | exit + clean up |
 
 `func` (and `peek`/`poke`'s `addr`) is an exported-symbol substring (e.g.
-`OnTouchMoved`), `0xADDR`, or a decimal.
+`OnTouchMoved`), `0xADDR`, or a decimal, each with an optional `+off`/`-off`
+suffix (hex or decimal) — e.g. `OnTouchMoved+0x4`, `0x80001000+24`.
 `types` for `trace_args`: one char per argument — `i` int, `u` uint, `x`/`p` hex
 pointer, `f` float, `s` C-string, `b` bool (integer and float args counted
 independently, per the hard-float ABI).
