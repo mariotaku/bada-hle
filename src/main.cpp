@@ -504,7 +504,9 @@ int main(int argc, char** argv) {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_COMPATIBILITY);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 16);
-    SDL_Window* win = SDL_CreateWindow("bada-hle", SDL_WINDOWPOS_CENTERED,
+    std::string exe_name = exe.substr(exe.find_last_of("/\\") + 1);
+    std::string base_title = "bada-hle [" + exe_name + "]";
+    SDL_Window* win = SDL_CreateWindow(base_title.c_str(), SDL_WINDOWPOS_CENTERED,
                                        SDL_WINDOWPOS_CENTERED, DEV_W, DEV_H, SDL_WINDOW_OPENGL);
     if (!win) {
         printf("SDL_CreateWindow: %s\n", SDL_GetError());
@@ -638,6 +640,8 @@ int main(int argc, char** argv) {
             start_control_server(atoi(cp), control_exec);
         }
         int frames = 0;
+        uint32_t fps_t0 = SDL_GetTicks(); // window-title FPS counter
+        int fps_frames = 0;
         for (bool running = true; running;) {
             SDL_Event ev;
             while (SDL_PollEvent(&ev)) {
@@ -699,6 +703,14 @@ int main(int argc, char** argv) {
             }
             if (++frames == 1) {
                 printf("[boot] first frame drawn\n");
+            }
+            if (uint32_t dt = SDL_GetTicks() - fps_t0; ++fps_frames, dt >= 500) {
+                char title[256];
+                snprintf(title, sizeof title, "%s %dfps", base_title.c_str(),
+                         (int)(fps_frames * 1000.0 / dt + 0.5));
+                SDL_SetWindowTitle(win, title);
+                fps_t0 += dt;
+                fps_frames = 0;
             }
             if (max_frames && frames >= max_frames) {
                 running = false;
