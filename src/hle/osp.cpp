@@ -407,15 +407,26 @@ void set_locale(const std::string& spec) {
         g_locale_country = country;
     }
     // Map to the bada Osp::Locales::LanguageCode / CountryCode enum values that
-    // GetLanguageCode()/GetCountryCode() return. Derived from FruitNinja's switch
-    // (the enum is alphabetical ISO 639-2); unmapped codes fall back to English/US.
+    // GetLanguageCode()/GetCountryCode() return (FLclLocale.h: LANGUAGE_* indexed
+    // from LANGUAGE_AAR=0, COUNTRY_* from COUNTRY_AF=0). bada uses ISO 639-2/T
+    // codes (fra/deu/zho, not fre/ger/chi); B-code aliases are accepted too.
+    // Unmapped codes fall back to English/US.
     static const std::map<std::string, int> kLang = {
-        {"ara", 0x14}, {"deu", 0x60}, {"ger", 0xcf}, {"eng", 0x7a}, {"fre", 0x88},
-        {"fra", 0x88}, {"ita", 0x95}, {"jpn", 0xc9}, {"kor", 0xcc}, {"rus", 0xe6},
-        {"pol", 0x159}, {"chi", 0x15b}, {"zho", 0x15b}, {"spa", 0x190}, {"por", 0x16a}};
+        {"ara", 20},  {"zho", 78},  {"chi", 78},  {"ces", 100}, {"cze", 100},
+        {"dan", 102}, {"nld", 115}, {"dut", 115}, {"eng", 122}, {"fin", 133},
+        {"fra", 136}, {"fre", 136}, {"deu", 149}, {"ger", 149}, {"ell", 163},
+        {"gre", 163}, {"heb", 172}, {"hin", 176}, {"hun", 182}, {"ind", 195},
+        {"ita", 201}, {"jpn", 204}, {"kor", 230}, {"msa", 273}, {"may", 273},
+        {"nor", 315}, {"fas", 341}, {"per", 341}, {"pol", 345}, {"por", 347},
+        {"ron", 359}, {"rum", 359}, {"rus", 362}, {"slk", 384}, {"slo", 384},
+        {"spa", 400}, {"swe", 412}, {"tha", 425}, {"tur", 443}, {"ukr", 451},
+        {"vie", 458}};
     static const std::map<std::string, int> kCountry = {
-        {"US", 0xe1}, {"GB", 0x4e}, {"FR", 0x4e}, {"DE", 0x3b}, {"CN", 0x1e},
-        {"TW", 0xc6}, {"BR", 0xc6}, {"ES", 0x3b}};
+        {"US", 225}, {"GB", 224}, {"CA", 38},  {"AU", 13},  {"FR", 73},
+        {"DE", 80},  {"IT", 105}, {"ES", 198}, {"BR", 30},  {"PT", 172},
+        {"RU", 177}, {"CN", 44},  {"TW", 207}, {"HK", 96},  {"JP", 107},
+        {"KR", 113}, {"NL", 150}, {"PL", 171}, {"SE", 204}, {"TR", 217},
+        {"MX", 138}, {"IN", 99}};
     if (auto it = kLang.find(g_locale_lang); it != kLang.end()) {
         g_locale_lang_enum = it->second;
     }
