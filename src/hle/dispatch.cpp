@@ -350,6 +350,13 @@ void init_dispatch() {
     printf("[hle] %zu handlers registered\n", g_handlers.size());
 }
 
+// Heuristic: an Itanium constructor mangling has the C1/C2/C3 (complete/base/
+// allocating ctor) marker closing the nested name, i.e. "C1E"/"C2E"/"C3E".
+static bool is_ctor_name(const std::string& n) {
+    return n.find("C1E") != std::string::npos || n.find("C2E") != std::string::npos ||
+           n.find("C3E") != std::string::npos;
+}
+
 void call(const std::string& name, Cpu& cpu) {
     static const bool g_trace = getenv("BADA_TRACE") != nullptr;
     if (g_trace) {
@@ -370,6 +377,18 @@ void call(const std::string& name, Cpu& cpu) {
     if (!g_warned_unknown[name]) {
         g_warned_unknown[name] = true;
         printf("[hle] STUB %s\n", demangle(name).c_str());
+    }
+    // Unhandled constructor: leave a valid no-op vtable on `this` (r0) and return
+    // it, so a later virtual call on the object lands on a no-op instead of
+    // jumping through an uninitialized vtable (e.g. Asphalt's Slider/OverlayPanel
+    // built by BVideoPlayer -> wild PC). Mirrors stub_ctor for registered stubs.
+    if (is_ctor_name(name)) {
+        uint32_t self = cpu.reg(UC_ARM_REG_R0);
+        if (self) {
+            cpu.write_u32(self, cpu.noop_vtable());
+        }
+        cpu.set_ret32(self);
+        return;
     }
     cpu.set_ret32(0);
 }
