@@ -260,6 +260,10 @@ void Cpu::add_observer(uint32_t addr, hle::Handler fn) {
     g_observers.push_back({a, fn});
     uc_hook h;
     uc_hook_add(uc, &h, UC_HOOK_CODE, (void*)&observer_hook, this, a, a);
+    // Drop any cached translation of that address: a hook added after the block
+    // was already translated is otherwise silently ignored (matters for hooks
+    // armed at runtime, e.g. the `args` debug command).
+    uc_ctl_remove_cache(uc, a, a + 4);
 }
 
 static std::vector<std::pair<uint32_t, Cpu::PatchFn>> g_patches;
@@ -292,6 +296,7 @@ void Cpu::patch(uint32_t addr, PatchFn fn) {
     g_patches.push_back({a, fn});
     uc_hook h;
     uc_hook_add(uc, &h, UC_HOOK_CODE, (void*)&patch_hook, this, a, a);
+    uc_ctl_remove_cache(uc, a, a + 4); // see add_observer
 }
 
 void Cpu::print_backtrace(const char* tag) {

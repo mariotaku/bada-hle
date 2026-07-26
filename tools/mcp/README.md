@@ -44,6 +44,7 @@ script; override with the `BADA_HLE_EXE` env var.
 | `tap(x, y)` / `gesture([x0,y0,...])` / `touch(kind,x,y)` | input (window pixels) |
 | `trace_args(func, types, count=1)` | print a function's args on its next calls |
 | `trace_calls(enable, filter="")` | live-log every dispatched guest call (off to unregister) |
+| `trace_log()` | drain the buffered `[trace]`/`[args]` lines (poll incrementally) |
 | `resolve(symbol)` | resolve a symbol to its guest address (hex) — inverse of `peek` |
 | `peek(addr, len)` / `poke(addr, hex)` | read/write guest memory (`addr` = 0xHEX, decimal, or symbol) |
 | `call(func, args=[])` | invoke a guest function (int/pointer args), returns r0 |
@@ -63,7 +64,7 @@ Each tool carries MCP `ToolAnnotations` (advisory hints a client may use to
 auto-approve safe calls or warn on risky ones):
 
 - **read-only**: `screenshot`, `peek`, `trace_args`, `attach`
-- **read-write**: `launch`, `tap`, `gesture`, `touch`
+- **read-write**: `launch`, `tap`, `gesture`, `touch`, `trace_log` (drains the buffer)
 - **destructive** (writes memory / runs guest code / tears down): `poke`,
   `call`, `command`, `quit`
 

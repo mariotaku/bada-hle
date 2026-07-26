@@ -40,7 +40,7 @@ mcp = FastMCP(
         "addresses accept an exported symbol name/substring or 0xHEX, with an "
         "optional +/-offset.\n"
         "5. trace_args (one function) / trace_calls (all calls) -- log guest "
-        "activity to the emulator console.\n\n"
+        "activity; retrieve the logged lines with trace_log.\n\n"
         "Tool annotations mark read-only vs. destructive (memory writes, guest "
         "calls, teardown). Prefer the typed tools; `command` is a raw escape hatch."
     ),
@@ -145,12 +145,28 @@ def trace_args(func: str, types: str, count: int = 1) -> str:
 def trace_calls(enable: bool, filter: str = "") -> str:
     """Toggle a live trace of every dispatched guest call (the global form of
     trace_args). When enabled, each call whose name contains `filter` (empty =
-    all) is logged to the emulator console as '[trace] <name>'. Call again with
-    enable=False to unregister; the reply reports how many calls were logged.
-    Note: the '[trace]' lines go to the emulator's console, not this reply."""
+    all) is logged as '[trace] <name>'. Call again with enable=False to
+    unregister; the reply reports how many calls were logged. Retrieve the logged
+    lines with trace_log() (this reply itself carries none)."""
     if not enable:
         return _send("trace off")
     return _send("trace on" + (f" {filter}" if filter else ""))
+
+
+@mcp.tool(annotations=RW)
+def trace_log() -> str:
+    """Return the trace output ('[trace]'/'[args]' lines from trace_calls /
+    trace_args) buffered in the emulator, and clear it -- so repeated calls poll
+    incrementally, each returning only what's new since the last call. Returns the
+    lines as text (empty if nothing was buffered)."""
+    path = os.path.join(tempfile.gettempdir(), "bada_tracelog.txt")
+    reply = _send(f"tracelog {path}")
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            body = f.read()
+    except OSError:
+        return reply  # couldn't read the dump file -> surface the raw reply
+    return body if body.strip() else f"(no new trace output; {reply})"
 
 
 @mcp.tool(annotations=RO)

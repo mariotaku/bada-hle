@@ -18,6 +18,18 @@ void dump_stats(); // viability report: call counts
 void set_trace(bool on, const std::string& filter);
 uint64_t trace_count(); // # of calls logged since the last set_trace(true, ...)
 
+// Trace-log buffer. `[trace]` (dispatch) and `[args]` (main.cpp) lines are also
+// captured into an in-memory ring buffer, since the control protocol replies are
+// one line and can't carry the multi-line trace stream. A driver (MCP's
+// `trace_log`) retrieves them via the `tracelog` command.
+//   push  -- append a line (ring-capped; oldest dropped when full)
+//   dump  -- write the buffer to `path` (one line each); if `clear`, empty it
+//            afterwards (drain semantics -> repeat polls return only new lines).
+//            Returns the line count written, or (size_t)-1 if `path` can't be
+//            opened; *dropped (if given) gets the count lost to the ring cap.
+void trace_log_push(const std::string& line);
+size_t trace_log_dump(const std::string& path, bool clear, uint64_t* dropped = nullptr);
+
 // per-module registration
 void register_libc();
 void register_gl();
@@ -33,6 +45,12 @@ void player_pump(Cpu& cpu);
 void set_package_root(const std::string& root); // .../FruitNinjaBada
 
 std::string demangle(const std::string& name);
+
+// Log timestamps. Trace lines ([sfx]/[aud]/[trace]/[args]) are prefixed with the
+// milliseconds since process start, so a burst can be read as a timeline (e.g.
+// one SFX per frame vs one per second) and correlated across subsystems.
+uint64_t log_ms();  // ms since the first call (process start)
+const char* log_ts(); // log_ms(), right-aligned for a line prefix ("   1234")
 
 void gl_set_window(void* sdl_window); // for sglSwapBuffers -> SDL_GL_SwapWindow
 

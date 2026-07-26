@@ -175,6 +175,81 @@ uint32_t g_pt_obj = 0;                          // guest Osp::Graphics::Point (x
 uint32_t g_ti_obj = 0;                          // guest TouchEventInfo (dummy)
 bool g_mouse_down = false;
 
+// ---- app focus / lifecycle (FruitNinja) ----
+// Bada delivers OnBackground()/OnForeground() to the Osp::App::Application when
+// the app leaves/returns to the foreground. FruitNinja::OnBackground -> Game::Paused
+// (opens the pause screen); OnForeground -> Game::UnPaused. We map SDL window
+// focus-loss/gain onto these so the game pauses when our window loses focus.
+uint32_t g_on_background = 0;                    // FruitNinja::OnBackground(this)
+uint32_t g_on_foreground = 0;                    // FruitNinja::OnForeground(this)
+bool g_app_focused = true;                       // debounce redundant focus events
+
+// ---- audio pump: the Mortar software mixer's missing heartbeat (FruitNinja) ----
+// MAMAudioThread is a *cooperative* mixer: Draw() ticks ThreadMainLoop() once per
+// frame, which calls FillBuffer() -- the function that mixes each voice, advances
+// its play cursor and, when a voice reaches its end, posts SendSoundStoppedCmd.
+// But once the output stream is up (state@+0x2c == 1), ThreadMainLoop only re-enters
+// FillBuffer if the previous block was refused (flag@+0x14). On hardware the real
+// pump is the AudioOut event path: IAudioOutEventListener::OnAudioOutBufferEndReached
+// -> MAMAudioThread::SubsystemBufferCopied(false) -> FillBuffer, once per consumed
+// buffer. Our Osp::Media::AudioOut is a write-only stub that never posts events, so
+// FillBuffer dies after the priming block: no voice ever ends, no stop is posted,
+// MAMAudioController::Update has nothing to dispatch, DefaultSoundRemovedCallback ->
+// GameSound::Release never runs, and GameSound's 32 slots leak until every later
+// SFXPlay is refused by FindFree() == -1 (i.e. the game goes silent).
+// So we generate the heartbeat here, at the true block rate: WriteSamples ships
+// 1200 bytes = 300 stereo S16 frames = 37.5 ms at the 8 kHz the game prepares.
+// SubsystemBufferCopied self-gates on the stream state, so early calls are no-ops.
+uint32_t g_mam_thread = 0;             // MAMAudioThread* (captured at Controller::Init)
+uint32_t g_subsystem_buffer_copied = 0; // MAMAudioThread::SubsystemBufferCopied(bool)
+bool g_audio_pump = true;              // BADA_NO_AUDIO_PUMP=1 disables (A/B testing)
+
+void audio_pump(Cpu& cpu) {
+    if (!g_audio_pump || !g_mam_thread || !g_subsystem_buffer_copied) {
+        return;
+    }
+    static uint32_t last = 0;
+    static uint32_t acc = 0; // elapsed, in half-milliseconds (37.5 ms -> 75)
+    uint32_t now = SDL_GetTicks();
+    if (last) {
+        acc += (now - last) * 2;
+    }
+    last = now;
+    for (int blocks = 0; acc >= 75 && blocks < 4; acc -= 75, blocks++) {
+        uint32_t r = 0;
+        cpu.run_guest(g_subsystem_buffer_copied, {g_mam_thread, 0}, r);
+    }
+    if (acc > 300) {
+        acc = 0; // a long stall (breakpoint, load spike) shouldn't burst-mix
+    }
+}
+
+// Count calls to the guest audio functions we hook for diagnosis
+// (BADA_TRACE_AUDIO=1). One handler for all of them: at an observer the PC *is*
+// the hooked entry, so the symbol names itself.
+std::map<std::string, uint64_t> g_aud_hits;
+void aud_count(Cpu& c) {
+    uint32_t off = 0;
+    std::string n = c.img ? c.img->nearest_symbol(c.reg(UC_ARM_REG_PC) & ~1u, &off) : std::string();
+    uint64_t k = ++g_aud_hits[n];
+    if (k <= 2) {
+        printf("%s [aud] %s call #%llu\n", hle::log_ts(), hle::demangle(n).c_str(),
+               (unsigned long long)k);
+    }
+}
+
+// Free entries in the guest GameSound pool: 32 slots at GameSound+0x08, stride
+// 0x3c, {MortarSound* sound, uint id, bool isFree}. FindFree() scans exactly this.
+int gs_free_slots(Cpu& c, uint32_t gs) {
+    int n = 0;
+    for (int i = 0; i < 32; i++) {
+        if (c.read_u32(gs + 0x10 + 0x3c * i) & 0xff) { // slot[i].isFree
+            n++;
+        }
+    }
+    return n;
+}
+
 struct GestureStep {
     int x, y, kind;
 };
@@ -202,6 +277,18 @@ void feed_touch(Cpu& cpu, SDL_Window* win, int kind, int wx, int wy) {
     uint32_t ret = 0;
     // OnTouch*(this=form, source=form, &currentPosition, &touchInfo)
     cpu.run_guest(g_on[kind], {g_glesform, g_glesform, g_pt_obj, g_ti_obj}, ret);
+}
+
+// Deliver an app-lifecycle transition (background/foreground) to the guest app,
+// as bada would: OnBackground()/OnForeground() take only `this` (app instance).
+// No-op unless the hook was resolved (non-FruitNinja) and the app exists.
+void feed_focus(Cpu& cpu, uint32_t hook, const char* what) {
+    if (!hook || !cpu.app_instance) {
+        return;
+    }
+    uint32_t ret = 0;
+    bool ok = cpu.run_guest(hook, {cpu.app_instance}, ret);
+    printf("[focus] %s%s\n", what, ok ? "" : " [FAULTED]");
 }
 
 // ---- function argument tracer (stdin: "args <func> <types> [count]") ----
@@ -244,7 +331,10 @@ bool arg_trace_fn(Cpu& c) {
         }
         out += buf;
     }
-    printf("[args] 0x%x(%s)\n", pc, out.c_str());
+    char line[512];
+    snprintf(line, sizeof line, "%s [args] 0x%x(%s)", hle::log_ts(), pc, out.c_str());
+    printf("%s\n", line);
+    hle::trace_log_push(line); // also buffer for retrieval via `tracelog`
     it->second.remaining--;
     return false; // let the real function run
 }
@@ -369,6 +459,23 @@ std::string run_command(Cpu& cpu, SDL_Window* win, std::string c, bool& quit) {
             return buf;
         }
         return "usage: trace on [filter] | trace off";
+    } else if (verb == "tracelog") {
+        // tracelog [path]  -- drain the buffered [trace]/[args] lines to a file
+        // (one per line) and clear the buffer, so the next poll returns only new
+        // lines. The single-line reply reports the count; the lines go to `path`.
+        std::string path = arg.empty() ? "tracelog.txt" : arg;
+        uint64_t dropped = 0;
+        size_t n = hle::trace_log_dump(path, true, &dropped);
+        if (n == (size_t)-1) {
+            return std::string("cannot write ") + path;
+        }
+        if (dropped) {
+            snprintf(buf, sizeof buf, "wrote %zu line(s) to %s (%llu dropped, buffer was full)",
+                     n, path.c_str(), (unsigned long long)dropped);
+        } else {
+            snprintf(buf, sizeof buf, "wrote %zu line(s) to %s", n, path.c_str());
+        }
+        return buf;
     } else if (verb == "addr" || verb == "resolve") {
         // addr <symbol|0xADDR>[+/-off]  -> resolved guest address (hex).
         // The inverse of peek: peek reads the value AT an address, this finds
@@ -668,6 +775,124 @@ int main(int argc, char** argv) {
         }
         printf("[touch] OnTouch P/M/R=0x%x/0x%x/0x%x ctor=0x%x\n", g_on[0], g_on[1], g_on[2],
                gctor);
+
+        // Focus: FruitNinja's app-lifecycle virtuals. Window focus-loss/gain map
+        // to these (OnBackground -> pause, OnForeground -> unpause).
+        g_on_background = img.resolve("_ZN10FruitNinja12OnBackgroundEv");
+        g_on_foreground = img.resolve("_ZN10FruitNinja12OnForegroundEv");
+        printf("[focus] OnBackground/OnForeground=0x%x/0x%x\n", g_on_background, g_on_foreground);
+
+        // ---- Sound tracing: hook the whole funnel, not just its tail ----
+        // Game SFX go
+        //   GameSound::SFXPlay(name, vol, vol2, finishCb, pitch)
+        //     -> SoundManager::SFXPlay -> SFXPlayInternal -> MortarSound::Load/Play
+        // GameSound owns 32 slots and only frees one in GameSound::Update() once
+        // MortarSound::IsPlaying() and IsPaused() are both false. With every slot
+        // busy, FindFree() returns -1 and SFXPlay bails *before* SFXPlayInternal:
+        // a "[sfx] GameSound::SFXPlay" line with no "[sfx] SFXPlayInternal" behind
+        // it is a dropped play (slot leak), not a missing hook. Music is a wholly
+        // separate path (Song*) that never reaches SFXPlayInternal.
+        auto trace = [&](const char* sym, hle::Handler fn) {
+            uint32_t a = img.resolve(sym) & ~1u; // & ~1: Thumb bit isn't part of the addr
+            if (a) {
+                cpu.add_observer(a, fn);
+            }
+            printf("[sfx] hook 0x%-8x %s\n", a, sym);
+        };
+        // r0=this, r1=name, r2=&finishCb, s0/s1=volume, s2=pitch (hard-float ABI).
+        // The slot walk makes the silent refusal visible: with no free slot the
+        // guest returns here, before SoundManager::SFXPlay, and nothing is played.
+        trace("_ZN9GameSound7SFXPlayEPKcffN6Mortar9Delegate1IbPNS2_11MortarSoundEEEf", [](Cpu& c) {
+            std::string name = c.read_cstr(c.reg(UC_ARM_REG_R1));
+            int freen = gs_free_slots(c, c.reg(UC_ARM_REG_R0));
+            if (freen == 0) {
+                static std::map<std::string, uint64_t> drops;
+                uint64_t n = ++drops[name];
+                if (n == 1 || n % 100 == 0) {
+                    printf("%s [sfx] GameSound::SFXPlay(\"%s\") NO FREE SLOT -- refused (x%llu)\n",
+                           hle::log_ts(), name.c_str(), (unsigned long long)n);
+                }
+                return;
+            }
+            printf("%s [sfx] GameSound::SFXPlay(\"%s\", %.2f, %.2f, pitch=%.2f) free=%d/32\n",
+                   hle::log_ts(), name.c_str(), c.argf32(0), c.argf32(1), c.argf32(2), freen);
+        });
+        // SFXPlayInternal(const char* name, unsigned long, MortarSound*, unsigned char, long)
+        trace("_ZN6Mortar12SoundManager15SFXPlayInternalEPKcmPNS_11MortarSoundEhl", [](Cpu& c) {
+            printf("%s [sfx]   SFXPlayInternal(\"%s\", snd=0x%x)\n", hle::log_ts(),
+                   c.read_cstr(c.reg(UC_ARM_REG_R1)).c_str(), c.reg(UC_ARM_REG_R3));
+        });
+        trace("_ZN9GameSound7KillAllEv",
+              [](Cpu&) { printf("%s [sfx] GameSound::KillAll()\n", hle::log_ts()); });
+        // Every volume change funnels through MortarSound::SetVolume (the only
+        // caller of MAMAudioController::SetSoundVolume). MortarSound is
+        // {vptr, char* m_Name, m_Handle, m_State} -- so the sound is nameable here,
+        // unlike downstream where only the opaque handle survives. GameSound::Update
+        // re-sends the volume every frame, so only log actual changes of the byte
+        // the mixer sees; that byte truncates without clamping, so >1.004 wraps.
+        trace("_ZN6Mortar11MortarSound9SetVolumeEf", [](Cpu& c) {
+            static std::map<uint32_t, int> last;
+            uint32_t self = c.reg(UC_ARM_REG_R0);
+            float vol = c.argf32(0);
+            int byte = (vol * 255.0f > 0.0f) ? (int)(uint8_t)(int)(vol * 255.0f) : 0;
+            auto it = last.find(self);
+            if (it != last.end() && it->second == byte) {
+                return;
+            }
+            last[self] = byte;
+            uint32_t handle = c.read_u32(self + 8);
+            uint32_t name = c.read_u32(self + 4);
+            printf("%s [sfx] SetVolume(\"%s\", %.3f -> %d/255%s)\n", hle::log_ts(),
+                   name ? c.read_cstr(name).c_str() : "?", vol, byte,
+                   handle ? "" : ", handle=0: dropped");
+        });
+        trace("_ZN6Mortar12SoundManager8SongPlayEPKc", [](Cpu& c) {
+            printf("%s [sfx] SongPlay(\"%s\")\n", hle::log_ts(),
+                   c.read_cstr(c.reg(UC_ARM_REG_R1)).c_str());
+        });
+        trace("_ZN6Mortar12SoundManager14SongSwitchPlayEPKc", [](Cpu& c) {
+            printf("%s [sfx] SongSwitchPlay(\"%s\")\n", hle::log_ts(),
+                   c.read_cstr(c.reg(UC_ARM_REG_R1)).c_str());
+        });
+        trace("_ZN6Mortar12SoundManager8SongStopEv",
+              [](Cpu&) { printf("%s [sfx] SongStop()\n", hle::log_ts()); });
+        trace("_ZN6Mortar12SoundManager12PreLoadSoundEPKc", [](Cpu& c) {
+            printf("%s [sfx] PreLoadSound(\"%s\")\n", hle::log_ts(),
+                   c.read_cstr(c.reg(UC_ARM_REG_R1)).c_str());
+        });
+        trace("_ZN6Mortar12SoundManager14PreLoadSoundExEPKcb", [](Cpu& c) {
+            printf("%s [sfx] PreLoadSoundEx(\"%s\", %u)\n", hle::log_ts(),
+                   c.read_cstr(c.reg(UC_ARM_REG_R1)).c_str(), c.reg(UC_ARM_REG_R2));
+        });
+
+        // ---- host heartbeat for the guest mixer (see audio_pump) ----
+        if (getenv("BADA_NO_AUDIO_PUMP")) {
+            g_audio_pump = false;
+        }
+        g_subsystem_buffer_copied = img.resolve("_ZN14MAMAudioThread21SubsystemBufferCopiedEb") & ~1u;
+        trace("_ZN18MAMAudioController4InitEP14MAMAudioThread", [](Cpu& c) {
+            g_mam_thread = c.reg(UC_ARM_REG_R1); // Init(this, MAMAudioThread*)
+            printf("[sfx] MAMAudioThread @ 0x%x -- host audio pump %s\n", g_mam_thread,
+                   g_audio_pump ? "armed" : "DISABLED (BADA_NO_AUDIO_PUMP)");
+        });
+        // Diagnosis: call counts along the mixer -> voice-end -> slot-release chain.
+        if (getenv("BADA_TRACE_AUDIO")) {
+            for (const char* s : {"_ZN14MAMAudioThread14ThreadMainLoopEv",
+                                  "_ZN14MAMAudioThread10FillBufferEv",
+                                  "_ZN14MAMAudioThread20ProcessSoundCommandsEv",
+                                  "_ZN14MAMAudioThread12PlayNewSoundERK16MAMSoundInputCmd",
+                                  "_ZN14MAMAudioThread19SendSoundStoppedCmdEj",
+                                  "_ZN14MAMAudioThread21SubsystemInitCompleteEb",
+                                  "_ZN14MAMAudioThread21SubsystemBufferCopiedEb",
+                                  "_ZN14MAMAudioThread17FireUpAudioStreamEv",
+                                  "_ZN18MAMAudioController6UpdateEv",
+                                  "_ZN18MAMAudioController9PlaySoundEP8MAMSoundPjb",
+                                  "_Z27DefaultSoundRemovedCallbackPN6Mortar11MortarSoundE",
+                                  "_ZN9GameSound7ReleaseEPN6Mortar11MortarSoundEPKc",
+                                  "_ZN20MortarAudioMixerBada12WriteSamplesEPvj"}) {
+                trace(s, aud_count);
+            }
+        }
     }
 
     // ---- Run static constructors ----
@@ -741,6 +966,27 @@ int main(int argc, char** argv) {
                 } else if (ev.type == SDL_MOUSEBUTTONUP && ev.button.button == SDL_BUTTON_LEFT) {
                     g_mouse_down = false;
                     feed_touch(cpu, win, TK_RELEASED, ev.button.x, ev.button.y);
+                } else if (ev.type == SDL_WINDOWEVENT) {
+                    // Window focus drives the app lifecycle: losing focus pauses
+                    // the game (OnBackground), regaining it resumes (OnForeground).
+                    bool lost = ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST ||
+                                ev.window.event == SDL_WINDOWEVENT_MINIMIZED ||
+                                ev.window.event == SDL_WINDOWEVENT_HIDDEN;
+                    bool gained = ev.window.event == SDL_WINDOWEVENT_FOCUS_GAINED ||
+                                  ev.window.event == SDL_WINDOWEVENT_RESTORED;
+                    if (lost && g_app_focused) {
+                        g_app_focused = false;
+                        if (g_mouse_down) { // don't leave a blade stroke held
+                            g_mouse_down = false;
+                            int mx = 0, my = 0;
+                            SDL_GetMouseState(&mx, &my);
+                            feed_touch(cpu, win, TK_RELEASED, mx, my);
+                        }
+                        feed_focus(cpu, g_on_background, "OnBackground (focus lost -> pause)");
+                    } else if (gained && !g_app_focused) {
+                        g_app_focused = true;
+                        feed_focus(cpu, g_on_foreground, "OnForeground (focus gained -> resume)");
+                    }
                 }
             }
             std::string cmd;
@@ -788,6 +1034,7 @@ int main(int argc, char** argv) {
                 SDL_GL_SwapWindow(win);
             }
             hle::player_pump(cpu); // signal no-op video clips as ended (intro skip)
+            audio_pump(cpu);       // AudioOut buffer-end heartbeat for the guest mixer
             if (++frames == 1) {
                 printf("[boot] first frame drawn\n");
             }
@@ -812,6 +1059,9 @@ int main(int argc, char** argv) {
             }
         }
         printf("[boot] rendered %d frames\n", frames);
+        for (auto& [n, k] : g_aud_hits) { // BADA_TRACE_AUDIO call counts
+            printf("[aud] %8llu  %s\n", (unsigned long long)k, hle::demangle(n).c_str());
+        }
     }
 
     hle::dump_stats();

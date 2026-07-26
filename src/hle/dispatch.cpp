@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <chrono>
 #include <cstdlib>
 #if defined(__has_include)
 #  if __has_include(<cxxabi.h>)
@@ -10,7 +11,9 @@
 #    define BADA_HAVE_CXXABI 1
 #  endif
 #endif
+#include <deque>
 #include <map>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -27,6 +30,23 @@ static uint64_t g_rt_count = 0;
 
 void register_handler(const char* name, Handler h) { g_handlers[name] = h; }
 
+// ---- log timestamps ----
+// A steady clock (not SDL_GetTicks) so this stays usable from the HLE modules.
+// The epoch is a dynamically-initialised global, i.e. process start, so boot
+// work and frame-loop events share one timeline.
+static const auto g_log_t0 = std::chrono::steady_clock::now();
+
+uint64_t log_ms() {
+    auto dt = std::chrono::steady_clock::now() - g_log_t0;
+    return (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(dt).count();
+}
+
+const char* log_ts() {
+    static char buf[24];
+    snprintf(buf, sizeof buf, "%7llu", (unsigned long long)log_ms());
+    return buf;
+}
+
 void set_trace(bool on, const std::string& filter) {
     g_rt_trace = on;
     g_rt_filter = filter;
@@ -36,6 +56,45 @@ void set_trace(bool on, const std::string& filter) {
 }
 
 uint64_t trace_count() { return g_rt_count; }
+
+// Trace-log ring buffer (see dispatch.h). Guarded by a mutex: trace lines are
+// pushed from the guest/main thread while `tracelog` may dump from the same
+// thread today, but the lock keeps it correct if that ever changes.
+static std::deque<std::string> g_trace_log;
+static uint64_t g_trace_dropped = 0;
+static std::mutex g_trace_log_mtx;
+static const size_t kTraceLogMax = 20000; // ~lines kept; oldest dropped when full
+
+void trace_log_push(const std::string& line) {
+    std::lock_guard<std::mutex> lk(g_trace_log_mtx);
+    g_trace_log.push_back(line);
+    while (g_trace_log.size() > kTraceLogMax) {
+        g_trace_log.pop_front();
+        g_trace_dropped++;
+    }
+}
+
+size_t trace_log_dump(const std::string& path, bool clear, uint64_t* dropped) {
+    std::lock_guard<std::mutex> lk(g_trace_log_mtx);
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) {
+        return (size_t)-1;
+    }
+    for (const auto& l : g_trace_log) {
+        fwrite(l.data(), 1, l.size(), f);
+        fputc('\n', f);
+    }
+    fclose(f);
+    size_t n = g_trace_log.size();
+    if (dropped) {
+        *dropped = g_trace_dropped;
+    }
+    if (clear) {
+        g_trace_log.clear();
+        g_trace_dropped = 0;
+    }
+    return n;
+}
 
 namespace {
 // Minimal Itanium C++ ABI demangler, used as the fallback on toolchains without
@@ -364,7 +423,9 @@ void call(const std::string& name, Cpu& cpu) {
     }
     if (g_rt_trace && (g_rt_filter.empty() || name.find(g_rt_filter) != std::string::npos)) {
         g_rt_count++;
-        printf("[trace] %s\n", demangle(name).c_str());
+        std::string line = std::string(log_ts()) + " [trace] " + demangle(name);
+        printf("%s\n", line.c_str());
+        trace_log_push(line); // also buffer for retrieval via `tracelog`
     }
     g_calls[name]++;
     auto it = g_handlers.find(name);
