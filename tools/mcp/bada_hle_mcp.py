@@ -60,17 +60,58 @@ _DEFAULT_EXE = os.environ.get(
 _state = {"proc": None, "host": "127.0.0.1", "port": int(os.environ.get("BADA_CONTROL_PORT", "4500"))}
 
 
-def _send(line: str) -> str:
-    """Send one command line to the control port and return the reply line."""
-    with socket.create_connection((_state["host"], _state["port"]), timeout=30) as s:
-        s.sendall((line + "\n").encode())
-        buf = b""
-        while b"\n" not in buf:
-            chunk = s.recv(8192)
-            if not chunk:
-                break
-            buf += chunk
-        return buf.split(b"\n", 1)[0].decode("utf-8", "replace")
+# Per-command deadline. The emulator services the control port from its main
+# loop, so a wedged guest (modal dialog, blocked render thread, crashed app that
+# still holds the listening socket) accepts the connection and then never
+# replies. Keep this well under a caller's own idle timeout so a stuck guest
+# surfaces as a clear error rather than as an unexplained stall.
+_CMD_TIMEOUT = float(os.environ.get("BADA_CMD_TIMEOUT", "20"))
+
+
+class HleTimeout(RuntimeError):
+    """The guest accepted the connection but did not answer in time."""
+
+
+def _send(line: str, timeout: float = None) -> str:
+    """Send one command line to the control port and return the reply line.
+
+    Bounded by an OVERALL deadline, not just a per-recv one: a guest that
+    dribbles bytes without ever sending a newline would otherwise loop forever,
+    because each individual recv() keeps succeeding.
+    """
+    budget = _CMD_TIMEOUT if timeout is None else timeout
+    deadline = time.monotonic() + budget
+    try:
+        with socket.create_connection((_state["host"], _state["port"]), timeout=budget) as s:
+            s.sendall((line + "\n").encode())
+            buf = b""
+            while b"\n" not in buf:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise HleTimeout(
+                        "no reply to {!r} within {:g}s ({} bytes read). The guest is "
+                        "likely wedged -- check the emulator window, or quit() and "
+                        "relaunch. Raise BADA_CMD_TIMEOUT for genuinely slow "
+                        "commands.".format(line, budget, len(buf))
+                    )
+                s.settimeout(remaining)
+                chunk = s.recv(8192)
+                if not chunk:
+                    break
+                buf += chunk
+            return buf.split(b"\n", 1)[0].decode("utf-8", "replace")
+    except socket.timeout:
+        raise HleTimeout(
+            "no reply to {!r} within {:g}s. The guest is likely wedged -- check the "
+            "emulator window, or quit() and relaunch.".format(line, budget)
+        )
+    except ConnectionRefusedError:
+        raise HleTimeout(
+            "nothing is listening on {}:{}. launch() the emulator first, or "
+            "attach(port) if it is running on another port.".format(
+                _state["host"], _state["port"]
+            )
+        )
 
 
 def _wait_port(port: int, timeout: float = 30.0) -> bool:
@@ -109,7 +150,19 @@ def screenshot() -> Image:
     # The emulator encodes PNG natively (SDL2_image), so ask for it directly --
     # no BMP->PNG conversion / Pillow dependency needed.
     png = os.path.join(tempfile.gettempdir(), "bada_shot.png")
-    _send(f"screenshot {png}")
+    # The path is FIXED, so a failed capture would silently return the PREVIOUS
+    # run's frame -- a stale image that looks like a real answer. Remove it
+    # first and require the emulator to have written a new one.
+    try:
+        os.remove(png)
+    except OSError:
+        pass
+    reply = _send(f"screenshot {png}")
+    if not os.path.exists(png) or os.path.getsize(png) == 0:
+        raise RuntimeError(
+            "screenshot produced no file at {} (control port replied {!r}). "
+            "Not returning a stale frame.".format(png, reply)
+        )
     return Image(path=png)
 
 
