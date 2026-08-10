@@ -306,6 +306,61 @@ void h_snprintf(Cpu& c) {
     write_out(c, out, size, r);
     c.set_ret32(r.size());
 }
+void h_sprintf(Cpu& c) {
+    uint32_t out = c.arg32(0);
+    std::string fmt = c.read_cstr(c.arg32(1));
+    int idx = 2;
+    auto next = [&]() { return c.arg32(idx++); };
+    auto nextd = [&]() { if (idx & 1) { idx++; } uint64_t b = (uint64_t)c.arg32(idx) | ((uint64_t)c.arg32(idx + 1) << 32); idx += 2; double d; memcpy(&d, &b, 8); return d; };
+    std::string r = fmt_core(c, fmt, next, nextd);
+    write_out(c, out, 0, r);
+    uint8_t z = 0;
+    c.write_mem(out + r.size(), &z, 1);
+    c.set_ret32((uint32_t)r.size());
+}
+void h_vsprintf(Cpu& c) {
+    uint32_t out = c.arg32(0);
+    std::string fmt = c.read_cstr(c.arg32(1));
+    uint32_t p = c.arg32(2);
+    auto next = [&]() { uint32_t v = c.read_u32(p); p += 4; return v; };
+    auto nextd = [&]() { p = (p + 7) & ~7u; uint64_t b = (uint64_t)c.read_u32(p) | ((uint64_t)c.read_u32(p + 4) << 32); p += 8; double d; memcpy(&d, &b, 8); return d; };
+    std::string r = fmt_core(c, fmt, next, nextd);
+    write_out(c, out, 0, r);
+    uint8_t z = 0;
+    c.write_mem(out + r.size(), &z, 1);
+    c.set_ret32((uint32_t)r.size());
+}
+// Number parsing. Stubbed, these returned 0 -- every numeric field the resource
+// files carry read back as zero.
+void h_atoi(Cpu& c) { c.set_ret32((uint32_t)atoi(c.read_cstr(c.arg32(0)).c_str())); }
+void h_atof(Cpu& c) { c.set_retf64(atof(c.read_cstr(c.arg32(0)).c_str())); }
+void h_strtol(Cpu& c) {
+    std::string s = c.read_cstr(c.arg32(0));
+    char* end = nullptr;
+    long v = strtol(s.c_str(), &end, (int)c.arg32(2));
+    if (uint32_t pend = c.arg32(1)) {
+        c.write_u32(pend, c.arg32(0) + (uint32_t)(end - s.c_str()));
+    }
+    c.set_ret32((uint32_t)v);
+}
+void h_strtoul(Cpu& c) {
+    std::string s = c.read_cstr(c.arg32(0));
+    char* end = nullptr;
+    unsigned long v = strtoul(s.c_str(), &end, (int)c.arg32(2));
+    if (uint32_t pend = c.arg32(1)) {
+        c.write_u32(pend, c.arg32(0) + (uint32_t)(end - s.c_str()));
+    }
+    c.set_ret32((uint32_t)v);
+}
+void h_strtod(Cpu& c) {
+    std::string s = c.read_cstr(c.arg32(0));
+    char* end = nullptr;
+    double v = strtod(s.c_str(), &end);
+    if (uint32_t pend = c.arg32(1)) {
+        c.write_u32(pend, c.arg32(0) + (uint32_t)(end - s.c_str()));
+    }
+    c.set_retf64(v);
+}
 void h_tolower(Cpu& c) { c.set_ret32(tolower((int)c.arg32(0))); }
 void h_toupper(Cpu& c) { c.set_ret32(toupper((int)c.arg32(0))); }
 // ctype -- XML/text parsers depend on these to tokenize
@@ -406,6 +461,18 @@ void h_f2iz(Cpu& c) { c.set_ret32((uint32_t)(int32_t)f_of(c.arg32(0))); }
 void h_i2d(Cpu& c) { dret(c, (double)(int32_t)c.arg32(0)); }
 void h_d2iz(Cpu& c) { c.set_ret32((uint32_t)(int32_t)darg(c, 0)); }
 void h_f2d(Cpu& c) { dret(c, (double)f_of(c.arg32(0))); }
+// 64-bit int conversions. The __aeabi_ helpers use the base (soft-float) ABI
+// even in a hard-float binary: the long long rides in r0:r1, the double comes
+// back in r0:r1.
+static int64_t larg(Cpu& c, int i) {
+    return (int64_t)((uint64_t)c.arg32(2 * i) | ((uint64_t)c.arg32(2 * i + 1) << 32));
+}
+void h_l2d(Cpu& c) { dret(c, (double)larg(c, 0)); }
+void h_ul2d(Cpu& c) { dret(c, (double)(uint64_t)larg(c, 0)); }
+void h_l2f(Cpu& c) { c.set_ret32(b_of((float)larg(c, 0))); }
+void h_ul2f(Cpu& c) { c.set_ret32(b_of((float)(uint64_t)larg(c, 0))); }
+void h_d2lz(Cpu& c) { c.set_ret64((uint64_t)(int64_t)darg(c, 0)); }
+void h_f2lz(Cpu& c) { c.set_ret64((uint64_t)(int64_t)f_of(c.arg32(0))); }
 void h_d2f(Cpu& c) { c.set_ret32(b_of((float)darg(c, 0))); }
 // comparisons: __aeabi_fcmp* return 1 when the predicate holds, else 0
 void h_fcmplt(Cpu& c) { c.set_ret32(f_of(c.arg32(0)) < f_of(c.arg32(1))); }
@@ -435,6 +502,20 @@ void h_guard_release(Cpu& c) {
 }
 void h_noop(Cpu& c) { c.set_ret32(0); }
 void h_rand(Cpu& c) { c.set_ret32(rand()); }
+void h_srand(Cpu& c) {
+    srand(c.arg32(0));
+    c.set_ret32(0);
+}
+// wide ctype: the guest's wchar_t is 4 bytes, the host's is 2 on Windows, so
+// classify the code point directly instead of calling the host isw* on it.
+void h_iswspace(Cpu& c) {
+    uint32_t w = c.arg32(0);
+    c.set_ret32(w < 128 && isspace((int)w) ? 1 : 0);
+}
+void h_towlower(Cpu& c) {
+    uint32_t w = c.arg32(0);
+    c.set_ret32(w < 128 ? (uint32_t)tolower((int)w) : w);
+}
 
 } // namespace
 
@@ -474,6 +555,14 @@ void register_libc() {
     register_handler("setlocale", h_setlocale);
     register_handler("vsnprintf", h_vsnprintf);
     register_handler("snprintf", h_snprintf);
+    register_handler("sprintf", h_sprintf);
+    register_handler("vsprintf", h_vsprintf);
+    register_handler("atoi", h_atoi);
+    register_handler("atol", h_atoi);
+    register_handler("atof", h_atof);
+    register_handler("strtol", h_strtol);
+    register_handler("strtoul", h_strtoul);
+    register_handler("strtod", h_strtod);
     register_handler("tolower", h_tolower);
     register_handler("toupper", h_toupper);
     register_handler("clock", h_clock);
@@ -525,6 +614,12 @@ void register_libc() {
     register_handler("__aeabi_i2d", h_i2d);
     register_handler("__aeabi_d2iz", h_d2iz);
     register_handler("__aeabi_f2d", h_f2d);
+    register_handler("__aeabi_l2d", h_l2d);
+    register_handler("__aeabi_ul2d", h_ul2d);
+    register_handler("__aeabi_l2f", h_l2f);
+    register_handler("__aeabi_ul2f", h_ul2f);
+    register_handler("__aeabi_d2lz", h_d2lz);
+    register_handler("__aeabi_f2lz", h_f2lz);
     register_handler("__aeabi_d2f", h_d2f);
     register_handler("__aeabi_fcmplt", h_fcmplt);
     register_handler("__aeabi_fcmple", h_fcmple);
@@ -546,5 +641,8 @@ void register_libc() {
     register_handler("__cxa_atexit", h_noop);
     register_handler("__gxx_personality_v0", h_noop);
     register_handler("rand", h_rand);
+    register_handler("srand", h_srand);
+    register_handler("iswspace", h_iswspace);
+    register_handler("towlower", h_towlower);
 }
 } // namespace hle

@@ -57,7 +57,7 @@ bool iequals(const std::string& a, const std::string& b) {
 }
 
 // Resolve `rel` (relative to root) walking each component case-insensitively.
-std::string ci_resolve(const std::string& root, const std::string& rel) {
+std::string ci_resolve(const std::string& root, const std::string& rel) try {
     fs::path cur = root;
     size_t i = 0;
     while (i < rel.size()) {
@@ -80,8 +80,11 @@ std::string ci_resolve(const std::string& root, const std::string& rel) {
         }                  // exact (fast path)
         std::string match; // else case-insensitive scan
         for (auto& e : fs::directory_iterator(cur, ec)) {
-            if (iequals(e.path().filename().string(), comp)) {
-                match = e.path().filename().string();
+            // u8string, not string: a name outside the ANSI code page makes
+            // MSVC's narrowing conversion throw.
+            std::string fn = e.path().filename().u8string();
+            if (iequals(fn, comp)) {
+                match = fn;
                 break;
             }
         }
@@ -91,6 +94,10 @@ std::string ci_resolve(const std::string& root, const std::string& rel) {
         cur /= match;
     }
     return cur.string();
+} catch (const std::exception&) {
+    // A guest path holding junk bytes cannot name a file. Report "not found"
+    // instead of unwinding out through the emulator.
+    return "";
 }
 
 // The guest path with a leading "/Home/" stripped (bada's app private dir).
@@ -387,6 +394,132 @@ void c_rewind(Cpu& c) {
     }
     c.set_ret32(0);
 }
+// PvZ's XML parser reads the file one character at a time through fgetc/ungetc,
+// so stubbing these two made it see EOF at once and parse nothing.
+void c_fgetc(Cpu& c) {
+    FILE* f = cf(c.arg32(0));
+    c.set_ret32(f ? (uint32_t)fgetc(f) : (uint32_t)EOF);
+}
+void c_ungetc(Cpu& c) {
+    FILE* f = cf(c.arg32(1));
+    c.set_ret32(f ? (uint32_t)ungetc((int)c.arg32(0), f) : (uint32_t)EOF);
+}
+void c_fputc(Cpu& c) {
+    FILE* f = cf(c.arg32(1));
+    c.set_ret32(f ? (uint32_t)fputc((int)c.arg32(0), f) : (uint32_t)EOF);
+}
+void c_fputs(Cpu& c) {
+    FILE* f = cf(c.arg32(1));
+    std::string s = c.read_cstr(c.arg32(0));
+    c.set_ret32(f ? (uint32_t)fputs(s.c_str(), f) : (uint32_t)EOF);
+}
+void c_feof(Cpu& c) {
+    FILE* f = cf(c.arg32(0));
+    c.set_ret32(f ? (uint32_t)feof(f) : 1);
+}
+void c_ferror(Cpu& c) {
+    FILE* f = cf(c.arg32(0));
+    c.set_ret32(f ? (uint32_t)ferror(f) : 1);
+}
+void c_fflush(Cpu& c) {
+    FILE* f = cf(c.arg32(0));
+    c.set_ret32(f ? (uint32_t)fflush(f) : 0);
+}
+// ---- POSIX file descriptors ----
+// PvZ loads its PNGs through open/read, not fopen. Left unregistered these
+// defaulted to returning 0 -- access() said "exists", open() handed back fd 0
+// and read() gave no bytes, so every PNG decoded to nothing, silently.
+std::map<int, FILE*> g_fds;
+int g_fd_next = 3;
+FILE* fdf(int fd) {
+    auto it = g_fds.find(fd);
+    return it == g_fds.end() ? nullptr : it->second;
+}
+void c_open(Cpu& c) {
+    std::string path = c.read_cstr(c.arg32(0));
+    uint32_t flags = c.arg32(1);
+    bool writing = (flags & 3) != 0 || (flags & 0100 /*O_CREAT*/) != 0;
+    std::string host = writing ? write_path(path) : resolve(path);
+    FILE* f = host.empty() ? nullptr : fopen(host.c_str(), writing ? "wb" : "rb");
+    if (!f) {
+        printf("[io] open(\"%s\") NOT FOUND\n", path.c_str());
+        c.set_ret32((uint32_t)-1);
+        return;
+    }
+    int fd = g_fd_next++;
+    g_fds[fd] = f;
+    c.set_ret32((uint32_t)fd);
+}
+void c_read(Cpu& c) {
+    FILE* f = fdf((int)c.arg32(0));
+    uint32_t ptr = c.arg32(1), n = c.arg32(2);
+    if (!f || !n) {
+        c.set_ret32(f ? 0 : (uint32_t)-1);
+        return;
+    }
+    std::vector<uint8_t> b(n);
+    size_t got = fread(b.data(), 1, n, f);
+    if (got) {
+        c.write_mem(ptr, b.data(), (uint32_t)got);
+    }
+    c.set_ret32((uint32_t)got);
+}
+void c_write(Cpu& c) {
+    FILE* f = fdf((int)c.arg32(0));
+    uint32_t ptr = c.arg32(1), n = c.arg32(2);
+    if (!f) {
+        c.set_ret32(n); // stdout/stderr: pretend it went out
+        return;
+    }
+    std::vector<uint8_t> b(n);
+    c.read_mem(ptr, b.data(), n);
+    c.set_ret32((uint32_t)fwrite(b.data(), 1, n, f));
+}
+void c_lseek(Cpu& c) {
+    FILE* f = fdf((int)c.arg32(0));
+    if (!f) {
+        c.set_ret32((uint32_t)-1);
+        return;
+    }
+    fseek(f, (int32_t)c.arg32(1), c.arg32(2));
+    c.set_ret32((uint32_t)ftell(f));
+}
+void c_close(Cpu& c) {
+    int fd = (int)c.arg32(0);
+    if (FILE* f = fdf(fd)) {
+        fclose(f);
+        g_fds.erase(fd);
+    }
+    c.set_ret32(0);
+}
+void c_access(Cpu& c) {
+    std::string path = c.read_cstr(c.arg32(0));
+    c.set_ret32(resolve(path).empty() ? (uint32_t)-1 : 0);
+}
+void c_getcwd(Cpu& c) {
+    uint32_t buf = c.arg32(0);
+    if (buf && c.arg32(1) >= 2) {
+        c.write_mem(buf, "/", 2);
+    }
+    c.set_ret32(buf);
+}
+void c_remove(Cpu& c) {
+    std::string host = resolve(c.read_cstr(c.arg32(0)));
+    std::error_code ec;
+    c.set_ret32(host.empty() || !fs::remove(host, ec) ? (uint32_t)-1 : 0);
+}
+void c_rename(Cpu& c) {
+    std::string from = resolve(c.read_cstr(c.arg32(0)));
+    std::string to = write_path(c.read_cstr(c.arg32(1)));
+    std::error_code ec;
+    if (from.empty()) {
+        c.set_ret32((uint32_t)-1);
+        return;
+    }
+    fs::rename(from, to, ec);
+    c.set_ret32(ec ? (uint32_t)-1 : 0);
+}
+
 void c_fclose(Cpu& c) {
     uint32_t h = c.arg32(0);
     FILE* f = cf(h);
@@ -433,6 +566,24 @@ void register_io() {
     register_handler("fseek", c_fseek);
     register_handler("ftell", c_ftell);
     register_handler("rewind", c_rewind);
+    register_handler("fgetc", c_fgetc);
+    register_handler("getc", c_fgetc);
+    register_handler("ungetc", c_ungetc);
+    register_handler("fputc", c_fputc);
+    register_handler("fputs", c_fputs);
+    register_handler("feof", c_feof);
+    register_handler("ferror", c_ferror);
+    register_handler("fflush", c_fflush);
     register_handler("fclose", c_fclose);
+
+    register_handler("open", c_open);
+    register_handler("read", c_read);
+    register_handler("write", c_write);
+    register_handler("lseek", c_lseek);
+    register_handler("close", c_close);
+    register_handler("access", c_access);
+    register_handler("getcwd", c_getcwd);
+    register_handler("remove", c_remove);
+    register_handler("rename", c_rename);
 }
 } // namespace hle

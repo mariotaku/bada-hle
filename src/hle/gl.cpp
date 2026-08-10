@@ -363,6 +363,10 @@ void g1_loadidentity(Cpu&) { glLoadIdentity(); }
 void g1_pushmatrix(Cpu&) { glPushMatrix(); }
 void g1_popmatrix(Cpu&) { glPopMatrix(); }
 void g1_frustumf(Cpu& c) { glFrustum(c.argf32(0), c.argf32(1), c.argf32(2), c.argf32(3), c.argf32(4), c.argf32(5)); }
+void g1_orthof(Cpu& c) { glOrtho(c.argf32(0), c.argf32(1), c.argf32(2), c.argf32(3), c.argf32(4), c.argf32(5)); }
+void g1_translatef(Cpu& c) { glTranslatef(c.argf32(0), c.argf32(1), c.argf32(2)); }
+void g1_rotatef(Cpu& c) { glRotatef(c.argf32(0), c.argf32(1), c.argf32(2), c.argf32(3)); }
+void g1_scalef(Cpu& c) { glScalef(c.argf32(0), c.argf32(1), c.argf32(2)); }
 void g1_loadmatrixf(Cpu& c) {
     float m[16];
     c.read_mem(c.arg32(0), m, 64);
@@ -426,6 +430,59 @@ void g1_teximage2d(Cpu& c) {
         p = data.data();
     }
     glTexImage2D(tgt, lvl, ifmt, w, h, bd, fmt, type, p);
+}
+void g1_texsubimage2d(Cpu& c) {
+    GLenum tgt = c.arg32(0);
+    GLint lvl = c.arg32(1), x = c.arg32(2), y = c.arg32(3);
+    GLsizei w = c.arg32(4), h = c.arg32(5);
+    GLenum fmt = c.arg32(6), type = c.arg32(7);
+    uint32_t px = c.arg32(8);
+    std::vector<uint8_t> data;
+    const void* p = nullptr;
+    if (px) {
+        data.resize(w * h * pixel_bytes(fmt, type));
+        c.read_mem(px, data.data(), data.size());
+        p = data.data();
+    }
+    glTexSubImage2D(tgt, lvl, x, y, w, h, fmt, type, p);
+}
+void g1_pixelstorei(Cpu& c) { glPixelStorei(c.arg32(0), c.arg32(1)); }
+void g1_geterror(Cpu& c) { c.set_ret32(glGetError()); }
+// GL_OES_framebuffer_object -> desktop ARB/core FBOs. The OES tokens share the
+// EXT/core values, so the arguments pass straight through. Older drivers only
+// export the EXT names, so fall back to those.
+template <class F>
+F fbo(const char* core, const char* ext) {
+    F f = host<F>(core);
+    return f ? f : host<F>(ext);
+}
+void g1_bindframebuffer(Cpu& c) {
+    fbo<bindfn>("glBindFramebuffer", "glBindFramebufferEXT")(c.arg32(0), c.arg32(1));
+}
+void g1_genframebuffers(Cpu& c) {
+    GLsizei n = c.arg32(0);
+    std::vector<GLuint> ids(n);
+    fbo<genfn>("glGenFramebuffers", "glGenFramebuffersEXT")(n, ids.data());
+    for (int i = 0; i < n; i++) {
+        c.write_u32(c.arg32(1) + i * 4, ids[i]);
+    }
+}
+void g1_deleteframebuffers(Cpu& c) {
+    GLsizei n = c.arg32(0);
+    std::vector<GLuint> ids(n);
+    for (int i = 0; i < n; i++) {
+        ids[i] = c.read_u32(c.arg32(1) + i * 4);
+    }
+    fbo<void (*)(GLsizei, const GLuint*)>("glDeleteFramebuffers", "glDeleteFramebuffersEXT")(n, ids.data());
+}
+void g1_framebuffertexture2d(Cpu& c) {
+    fbo<void (*)(GLenum, GLenum, GLenum, GLuint, GLint)>("glFramebufferTexture2D",
+                                                         "glFramebufferTexture2DEXT")(
+        c.arg32(0), c.arg32(1), c.arg32(2), c.arg32(3), c.arg32(4));
+}
+void g1_checkframebufferstatus(Cpu& c) {
+    c.set_ret32(fbo<GLenum (*)(GLenum)>("glCheckFramebufferStatus",
+                                        "glCheckFramebufferStatusEXT")(c.arg32(0)));
 }
 // buffers
 void g1_bindbuffer(Cpu& c) { host<bindfn>("glBindBuffer")(c.arg32(0), c.arg32(1)); }
@@ -688,6 +745,10 @@ void register_gl() {
     register_handler("glPushMatrix_1", g1_pushmatrix);
     register_handler("glPopMatrix_1", g1_popmatrix);
     register_handler("glFrustumf_1", g1_frustumf);
+    register_handler("glOrthof_1", g1_orthof);
+    register_handler("glTranslatef_1", g1_translatef);
+    register_handler("glRotatef_1", g1_rotatef);
+    register_handler("glScalef_1", g1_scalef);
     register_handler("glLoadMatrixf_1", g1_loadmatrixf);
     register_handler("glMultMatrixf_1", g1_multmatrixf);
     register_handler("glActiveTexture_1", g1_activetexture);
@@ -698,6 +759,14 @@ void register_gl() {
     register_handler("glGenTextures_1", g1_gentextures);
     register_handler("glDeleteTextures_1", g1_deletetextures);
     register_handler("glTexImage2D_1", g1_teximage2d);
+    register_handler("glTexSubImage2D_1", g1_texsubimage2d);
+    register_handler("glPixelStorei_1", g1_pixelstorei);
+    register_handler("glGetError_1", g1_geterror);
+    register_handler("glBindFramebufferOES_1", g1_bindframebuffer);
+    register_handler("glGenFramebuffersOES_1", g1_genframebuffers);
+    register_handler("glDeleteFramebuffersOES_1", g1_deleteframebuffers);
+    register_handler("glFramebufferTexture2DOES_1", g1_framebuffertexture2d);
+    register_handler("glCheckFramebufferStatusOES_1", g1_checkframebufferstatus);
     register_handler("glBindBuffer_1", g1_bindbuffer);
     register_handler("glGenBuffers_1", g1_genbuffers);
     register_handler("glBufferData_1", g1_bufferdata);
