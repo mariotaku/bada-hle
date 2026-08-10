@@ -1057,7 +1057,8 @@ int main(int argc, char** argv) {
                 glClear(GL_COLOR_BUFFER_BIT);
                 SDL_GL_SwapWindow(win);
             }
-            hle::player_pump(cpu); // signal no-op video clips as ended (intro skip)
+            hle::user_event_pump(cpu); // deliver Control::SendUserEvent posts
+            hle::player_pump(cpu);     // signal no-op video clips as ended (intro skip)
             audio_pump(cpu);       // AudioOut buffer-end heartbeat for the guest mixer
             if (++frames == 1) {
                 printf("[boot] first frame drawn\n");

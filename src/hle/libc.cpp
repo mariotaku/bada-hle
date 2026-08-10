@@ -107,6 +107,25 @@ void h_strncmp(Cpu& c) {
     uint32_t n = c.arg32(2);
     c.set_ret32((uint32_t)strncmp(a.c_str(), b.c_str(), n));
 }
+// PvZ keys its resource map on std::string with a StringLessNoCase comparator,
+// which calls this. Unregistered, it returned 0 -- every key compared equal, the
+// red-black tree collapsed and every image lookup came back null.
+void h_strcasecmp(Cpu& c) {
+    std::string a = c.read_cstr(c.arg32(0)), b = c.read_cstr(c.arg32(1));
+    size_t n = std::max(a.size(), b.size()) + 1;
+    for (size_t i = 0; i < n; i++) {
+        int ca = tolower((unsigned char)(i < a.size() ? a[i] : 0));
+        int cb = tolower((unsigned char)(i < b.size() ? b[i] : 0));
+        if (ca != cb) {
+            c.set_ret32((uint32_t)(ca - cb));
+            return;
+        }
+        if (!ca) {
+            break;
+        }
+    }
+    c.set_ret32(0);
+}
 void h_strncasecmp(Cpu& c) {
     std::string a = c.read_cstr(c.arg32(0)), b = c.read_cstr(c.arg32(1));
     uint32_t n = c.arg32(2);
@@ -543,6 +562,7 @@ void register_libc() {
     register_handler("strcat", h_strcat);
     register_handler("strncat", h_strncat);
     register_handler("strncmp", h_strncmp);
+    register_handler("strcasecmp", h_strcasecmp);
     register_handler("strncasecmp", h_strncasecmp);
     register_handler("strchr", h_strchr);
     register_handler("strrchr", h_strrchr);
@@ -558,7 +578,6 @@ void register_libc() {
     register_handler("sprintf", h_sprintf);
     register_handler("vsprintf", h_vsprintf);
     register_handler("atoi", h_atoi);
-    register_handler("atol", h_atoi);
     register_handler("atof", h_atof);
     register_handler("strtol", h_strtol);
     register_handler("strtoul", h_strtoul);

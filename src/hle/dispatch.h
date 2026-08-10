@@ -42,6 +42,10 @@ void set_locale(const std::string& spec); // override reported system locale (--
 // once a no-op clip has elapsed, so apps advance past intro movies. Needs a Cpu&
 // to re-enter the guest, so it's called from the frame loop (not a handler).
 void player_pump(Cpu& cpu);
+// Per-frame pump (osp.cpp): delivers whatever Control::SendUserEvent queued to
+// the app's OnUserEventReceivedN. bada posts these to the UI event loop, so the
+// callback lands on a later frame, not inside the SendUserEvent call.
+void user_event_pump(Cpu& cpu);
 void set_package_root(const std::string& root); // .../FruitNinjaBada
 
 std::string demangle(const std::string& name);

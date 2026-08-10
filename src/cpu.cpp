@@ -470,5 +470,16 @@ uint32_t Cpu::alloc(uint32_t size, uint32_t align) {
     heap_next_ = align_up(heap_next_, align);
     uint32_t p = heap_next_;
     heap_next_ += size;
+    // Past the mapping the guest would write into unmapped memory and fault
+    // somewhere unrelated. Say so once, here, where the cause is obvious.
+    if (heap_next_ > guest::HEAP_BASE + guest::HEAP_SIZE) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            printf("[cpu] GUEST HEAP EXHAUSTED at 0x%x (%u MB); nothing is ever freed\n", p,
+                   guest::HEAP_SIZE / (1024 * 1024));
+        }
+        return 0;
+    }
     return p;
 }

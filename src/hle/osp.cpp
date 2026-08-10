@@ -4,6 +4,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <ctime>
+#include <deque>
 #include <map>
 #include <string>
 #include <vector>
@@ -290,6 +292,22 @@ void frame_getframe(Cpu& c) { c.set_ret32(g_frame); }
 // Application::GetInstance() -- the app object the factory built. Returning 0
 // here hands the caller a null `this`.
 void app_getinstance(Cpu& c) { c.set_ret32(c.app_instance); }
+
+// Control::SendUserEvent(long requestId, const IList* pArgs) -- bada posts the
+// request to the UI event loop and the app's OnUserEventReceivedN picks it up on
+// a later turn. Queue it here; user_event_pump delivers it from the frame loop.
+// PvZ starts its whole resource load this way (TitleScreen::Update ->
+// SendStartLoading -> SendUserEvent(0x22b)), so a no-op stub left it on a black
+// screen forever.
+struct UserEvent {
+    uint32_t id;
+    uint32_t args;
+};
+std::deque<UserEvent> g_user_events;
+void control_senduserevent(Cpu& c) {
+    g_user_events.push_back({c.arg32(1), c.arg32(2)});
+    c.set_ret32(0);
+}
 void app_getappframe(Cpu& c) {
     if (!g_appframe) {
         g_frame = c.make_stub_object(256, 64);                  // the Frame/Container
@@ -385,6 +403,8 @@ void register_osp() {
     register_handler("_ZN3Osp3App11ApplicationC1Ev", stub_ctor);
     register_handler("_ZNK3Osp3App11Application11GetAppFrameEv", app_getappframe);
     register_handler("_ZN3Osp3App11Application11GetInstanceEv", app_getinstance);
+    register_handler("_ZNK3Osp2Ui7Control13SendUserEventElPKNS_4Base10Collection5IListE",
+                     control_senduserevent);
     register_handler("_ZN3Osp4Base8DateTimeC1Ev", datetime_ctor);
     register_handler("_ZN3Osp4Base8DateTimeC2Ev", datetime_ctor);
     register_handler("_ZNK3Osp4Base8DateTime7GetTimeEv", datetime_gettime);
@@ -550,6 +570,26 @@ void player_pump(Cpu& cpu) {
             uint32_t ret = 0;
             cpu.run_guest(p.end_cb, {p.listener}, ret);
         }
+    }
+}
+
+// Per frame (main/GL thread): hand queued user events to the app's
+// OnUserEventReceivedN(requestId, pArgs) override.
+void user_event_pump(Cpu& cpu) {
+    if (g_user_events.empty() || !cpu.app_instance) {
+        return;
+    }
+    static uint32_t cb = cpu.img ? cpu.img->resolve_contains("20OnUserEventReceivedN") : 0;
+    if (!cb) {
+        g_user_events.clear();
+        return;
+    }
+    while (!g_user_events.empty()) {
+        UserEvent e = g_user_events.front();
+        g_user_events.pop_front();
+        uint32_t ret = 0;
+        printf("[osp] user event %u -> OnUserEventReceivedN\n", e.id);
+        cpu.run_guest(cb, {cpu.app_instance, e.id, e.args}, ret);
     }
 }
 } // namespace hle

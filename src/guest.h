@@ -26,8 +26,11 @@ constexpr uint32_t STACK_TOP = 0x70000000;
 constexpr uint32_t STACK_SIZE = 0x00800000; // 8 MB
 
 // Guest heap for Osp_allocEx / malloc / new (bump allocator).
+// Nothing is ever freed, so the size has to cover every allocation the app makes
+// over its whole run, not its peak footprint. PvZ decoding its PNG set blew
+// through 128 MB and wrote past the end of the mapping.
 constexpr uint32_t HEAP_BASE = 0x80000000;
-constexpr uint32_t HEAP_SIZE = 0x08000000; // 128 MB
+constexpr uint32_t HEAP_SIZE = 0x20000000; // 512 MB
 
 inline uint32_t tramp_addr(uint32_t import_index) {
     return HLE_BASE + (import_index + 1) * 4; // +1: slot 0 reserved
