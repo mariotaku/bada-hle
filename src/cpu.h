@@ -5,6 +5,7 @@
 #include <initializer_list>
 #include <string>
 #include <unicorn/unicorn.h>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -13,9 +14,13 @@
 class Cpu {
   public:
     uc_engine* uc = nullptr;
-    ElfImage* img = nullptr;
+    ElfImage* img = nullptr;             // the app image
+    std::vector<ElfImage*> images;       // every mapped image, load order
 
-    bool init(ElfImage& image, std::string& err);
+    // `lib`, when given, is a second image (the guest libstdc++.so) mapped
+    // alongside the app. App imports resolve against it before falling back to
+    // an HLE trampoline, so the real library code runs instead of an HLE stub.
+    bool init(ElfImage& image, std::string& err, ElfImage* lib = nullptr);
 
     // --- Boot ---
     void run_init_array(); // run DT_INIT_ARRAY constructors
@@ -60,6 +65,8 @@ class Cpu {
 
     uint32_t reg(int ucreg);
     void set_reg(int ucreg, uint32_t v);
+    // Nearest defined FUNC at or below addr, across every mapped image.
+    std::string symbolize(uint32_t addr, uint32_t* off = nullptr) const;
     void print_backtrace(const char* tag);             // scan guest stack for code return addrs
     void add_observer(uint32_t addr, hle::Handler fn); // log-only hook at a guest addr
 
@@ -74,9 +81,15 @@ class Cpu {
 
   private:
     uint32_t heap_next_ = 0;
-    std::vector<hle::Handler> synth_; // synthetic handlers (slot = import_count + index)
+    // Trampoline slots are keyed by symbol name and shared by all images, so the
+    // same import in two images lands on one slot and one HLE handler.
+    std::vector<std::string> slots_;
+    std::unordered_map<std::string, uint32_t> slot_of_;
+    uint32_t synth_base_ = 0;         // first slot index used by synth_
+    std::vector<hle::Handler> synth_; // synthetic handlers (slot = synth_base_ + index)
     uint32_t noop_tramp_ = 0;
     uint32_t noop_vtable_ = 0;
+    uint32_t import_slot(const std::string& name); // slot address for an import
     bool map_image(std::string& err);
     void apply_relocs();
     static void hook_code(uc_engine* uc, uint64_t addr, uint32_t size, void* user);

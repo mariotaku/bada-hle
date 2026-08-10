@@ -17,6 +17,10 @@ constexpr uint32_t HLE_RETURN = HLE_BASE; // slot 0
 constexpr uint32_t HLE_DATA_BASE = 0x41000000;
 constexpr uint32_t HLE_DATA_SIZE = 0x00100000;
 
+// Second image (the guest libstdc++.so). Its own vaddrs start at 0, so it loads
+// at this bias, clear of the app image (which sits below ~0x400000).
+constexpr uint32_t LIB_BASE = 0x10000000;
+
 // Guest stack (grows down).
 constexpr uint32_t STACK_TOP = 0x70000000;
 constexpr uint32_t STACK_SIZE = 0x00800000; // 8 MB

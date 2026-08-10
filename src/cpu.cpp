@@ -15,8 +15,14 @@
 static uint32_t align_down(uint32_t v, uint32_t a) { return v & ~(a - 1); }
 static uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
 
-bool Cpu::init(ElfImage& image, std::string& err) {
+bool Cpu::init(ElfImage& image, std::string& err, ElfImage* lib) {
     img = &image;
+    // The library goes first: its constructors must run before the app's, and
+    // its exports win when both images define a name.
+    if (lib) {
+        images.push_back(lib);
+    }
+    images.push_back(&image);
     uc_err e = uc_open(UC_ARCH_ARM, UC_MODE_ARM, &uc);
     if (e) {
         err = std::string("uc_open: ") + uc_strerror(e);
@@ -68,55 +74,107 @@ bool Cpu::init(ElfImage& image, std::string& err) {
 }
 
 bool Cpu::map_image(std::string& err) {
-    uint32_t lo = 0xffffffff, hi = 0;
-    for (auto& s : img->segments) {
-        lo = std::min(lo, s.vaddr);
-        hi = std::max(hi, s.vaddr + s.memsz);
+    for (ElfImage* im : images) {
+        uint32_t lo = 0xffffffff, hi = 0;
+        for (auto& s : im->segments) {
+            lo = std::min(lo, s.vaddr);
+            hi = std::max(hi, s.vaddr + s.memsz);
+        }
+        lo = align_down(lo, 0x1000);
+        hi = align_up(hi, 0x1000);
+        uc_err e = uc_mem_map(uc, lo, hi - lo, UC_PROT_ALL);
+        if (e) {
+            err = "map " + im->name + ": " + uc_strerror(e);
+            return false;
+        }
+        for (auto& s : im->segments) {
+            uc_mem_write(uc, s.vaddr, s.data, s.filesz); // bss stays zero (fresh map)
+        }
+        printf("[cpu] %s mapped 0x%x..0x%x (%u KB)\n", im->name.c_str(), lo, hi,
+               (hi - lo) / 1024);
     }
-    lo = align_down(lo, 0x1000);
-    hi = align_up(hi, 0x1000);
-    uc_err e = uc_mem_map(uc, lo, hi - lo, UC_PROT_ALL);
-    if (e) {
-        err = std::string("map image: ") + uc_strerror(e);
-        return false;
-    }
-    for (auto& s : img->segments) {
-        uc_mem_write(uc, s.vaddr, s.data, s.filesz); // bss stays zero (fresh map)
-    }
-    printf("[cpu] image mapped 0x%x..0x%x (%u KB)\n", lo, hi, (hi - lo) / 1024);
     return true;
+}
+
+// One trampoline slot per distinct import name, shared by every image.
+uint32_t Cpu::import_slot(const std::string& name) {
+    auto it = slot_of_.find(name);
+    if (it != slot_of_.end()) {
+        return guest::tramp_addr(it->second);
+    }
+    uint32_t idx = (uint32_t)slots_.size();
+    slots_.push_back(name);
+    slot_of_[name] = idx;
+    return guest::tramp_addr(idx);
+}
+
+// Name an address using whichever image it falls in (app or library).
+std::string Cpu::symbolize(uint32_t addr, uint32_t* off) const {
+    for (ElfImage* im : images) {
+        std::string n = im->nearest_symbol(addr, off);
+        if (!n.empty()) {
+            return n;
+        }
+    }
+    return std::string();
 }
 
 void Cpu::apply_relocs() {
     uint32_t data_next = guest::HLE_DATA_BASE;
-    int n_func = 0, n_data = 0, n_rel = 0;
-    for (auto& r : img->relocs) {
-        uint32_t value = 0;
-        if (r.type == R_ARM_RELATIVE) {
-            n_rel++;
-            continue;
-        } // bias 0: in-place ok
-        auto it = img->sym_to_import.find(r.symidx);
-        if (it != img->sym_to_import.end()) {
-            uint32_t imp = it->second;
-            if (img->import_is_data[imp]) {
-                value = data_next;
-                data_next += 16;
-                n_data++; // zeroed data stub
-            } else {
-                value = guest::tramp_addr(imp);
-                n_func++; // trampoline
+    int n_func = 0, n_data = 0, n_rel = 0, n_cross = 0;
+    // Data-import stubs are shared by name too: two images importing the same
+    // object must see the same storage.
+    std::unordered_map<std::string, uint32_t> data_stub;
+    for (ElfImage* im : images) {
+        for (auto& r : im->relocs) {
+            uint32_t value = 0;
+            if (r.type == R_ARM_RELATIVE) {
+                n_rel++;
+                if (im->bias) {
+                    write_u32(r.offset, read_u32(r.offset) + im->bias);
+                }
+                continue; // bias 0: in-place ok
             }
-        } else if (r.symidx < img->dynsyms.size()) {
-            value = img->dynsyms[r.symidx].value; // defined symbol
+            auto it = im->sym_to_import.find(r.symidx);
+            if (it != im->sym_to_import.end()) {
+                const std::string& nm = im->imports[it->second];
+                // Another image may define what this one imports.
+                uint32_t def = 0;
+                for (ElfImage* other : images) {
+                    if (other != im && (def = other->resolve(nm))) {
+                        break;
+                    }
+                }
+                if (def) {
+                    value = def;
+                    n_cross++;
+                } else if (im->import_is_data[it->second]) {
+                    auto d = data_stub.find(nm);
+                    if (d == data_stub.end()) {
+                        d = data_stub.emplace(nm, data_next).first;
+                        data_next += 16;
+                        n_data++; // zeroed data stub
+                    }
+                    value = d->second;
+                } else {
+                    value = import_slot(nm);
+                    n_func++; // trampoline
+                }
+            } else if (r.symidx < im->dynsyms.size()) {
+                value = im->dynsyms[r.symidx].value; // defined symbol
+            }
+            if (r.type == R_ARM_ABS32) {
+                // S + A. With no symbol the addend alone is an image-relative
+                // address, so it needs the bias.
+                value += read_u32(r.offset) + (r.symidx ? 0 : im->bias);
+            }
+            write_u32(r.offset, value);
         }
-        if (r.type == R_ARM_ABS32) {
-            value += read_u32(r.offset); // add in-place addend
-        }
-        write_u32(r.offset, value);
     }
-    printf("[cpu] relocs: %d func-imports, %d data-imports, %d relative\n",
-           n_func, n_data, n_rel);
+    // Freeze the import range: synthetic trampolines start after it.
+    synth_base_ = (uint32_t)slots_.size();
+    printf("[cpu] relocs: %d func-imports, %d data-imports, %d cross-image, %d relative\n",
+           n_func, n_data, n_cross, n_rel);
 }
 
 // ---- dispatch ----
@@ -133,12 +191,20 @@ void Cpu::hook_code(uc_engine*, uint64_t addr, uint32_t, void* user) {
 static void synth_noop(Cpu& c) { c.set_ret32(0); }
 
 void Cpu::dispatch(uint32_t idx) {
-    uint32_t nimp = img->imports.size();
-    if (idx < nimp) {
-        hle::call(img->imports[idx], *this);
+    if (idx < synth_base_) {
+        // A host exception escaping a handler would unwind through Unicorn and
+        // kill the process with no context. Name the handler and stop cleanly.
+        try {
+            hle::call(slots_[idx], *this);
+        } catch (const std::exception& ex) {
+            printf("[hle] EXCEPTION in %s: %s\n", hle::demangle(slots_[idx]).c_str(), ex.what());
+            print_backtrace("bt");
+            set_ret32(0);
+            uc_emu_stop(uc);
+        }
         return;
     }
-    uint32_t s = idx - nimp; // synthetic vtable/method slot
+    uint32_t s = idx - synth_base_; // synthetic vtable/method slot
     if (s < synth_.size() && synth_[s]) {
         synth_[s](*this);
     } else {
@@ -147,7 +213,7 @@ void Cpu::dispatch(uint32_t idx) {
 }
 
 uint32_t Cpu::bind_trampoline(hle::Handler h) {
-    uint32_t idx = img->imports.size() + synth_.size();
+    uint32_t idx = synth_base_ + synth_.size();
     synth_.push_back(h);
     return guest::tramp_addr(idx);
 }
@@ -191,9 +257,11 @@ void Cpu::request_exit() {
 
 // ---- boot ----
 void Cpu::run_init_array() {
-    for (uint32_t fn : img->init_array) {
-        uint32_t ret;
-        run_guest(fn, {}, ret);
+    for (ElfImage* im : images) {
+        for (uint32_t fn : im->init_array) {
+            uint32_t ret;
+            run_guest(fn, {}, ret);
+        }
     }
 }
 
@@ -222,7 +290,7 @@ bool Cpu::run_guest(uint32_t addr, const std::vector<uint32_t>& args, uint32_t& 
         uint32_t pc;
         uc_reg_read(uc, UC_ARM_REG_PC, &pc);
         uint32_t poff = 0;
-        std::string pn = img ? img->nearest_symbol(pc, &poff) : std::string();
+        std::string pn = symbolize(pc, &poff);
         printf("[cpu] emu stopped at pc=0x%x", pc);
         if (!pn.empty()) {
             printf(" (%s+0x%x)", hle::demangle(pn).c_str(), poff);
@@ -307,7 +375,7 @@ void Cpu::print_backtrace(const char* tag) {
     for (uint32_t a = sp, n = 0; a < guest::STACK_TOP && n < 12; a += 4) {
         uint32_t t = read_u32(a) & ~1u;
         uint32_t off = 0;
-        std::string nm = img ? img->nearest_symbol(t, &off) : std::string();
+        std::string nm = symbolize(t, &off);
         if (!nm.empty() && off < 0x8000) {
             printf("[cpu]    0x%-8x %s+0x%x\n", t, hle::demangle(nm).c_str(), off);
             n++;

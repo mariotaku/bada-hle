@@ -19,6 +19,17 @@
 
 static const std::string kEmpty;
 
+// Some builds (PvZ) emit an import whose Itanium mangling lost its leading
+// underscore -- "ZN3Osp3App11Application7ExecuteE..." instead of "_ZN...".
+// Put the underscore back so the name matches the HLE handler table.
+static std::string canonical_import_name(const std::string& name) {
+    if (name.size() > 2 && name[0] == 'Z' &&
+        (name[1] == 'N' || name[1] == 'S' || name[1] == 'T' || name[1] == 'Z')) {
+        return "_" + name;
+    }
+    return name;
+}
+
 const std::string& ElfImage::sym_name(uint32_t idx) const {
     if (idx < dynsyms.size()) {
         return dynsyms[idx].name;
@@ -67,7 +78,10 @@ uint32_t ElfImage::resolve_contains(const std::string& substr) const {
     return 0;
 }
 
-bool ElfImage::load(const std::string& path, std::string& err) {
+bool ElfImage::load(const std::string& path, std::string& err, uint32_t load_bias) {
+    bias = load_bias;
+    size_t slash = path.find_last_of("/\\");
+    name = slash == std::string::npos ? path : path.substr(slash + 1);
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) {
         err = "cannot open " + path;
@@ -169,7 +183,7 @@ bool ElfImage::load(const std::string& path, std::string& err) {
             return;
         }
         uint32_t idx = imports.size();
-        imports.push_back(s.name);
+        imports.push_back(canonical_import_name(s.name));
         import_is_data.push_back(s.type == STT_OBJECT);
         sym_to_import[symidx] = idx;
     };
@@ -200,8 +214,29 @@ bool ElfImage::load(const std::string& path, std::string& err) {
         }
     }
 
-    printf("[elf] entry=0x%x segments=%zu dynsyms=%zu imports=%zu relocs=%zu init=%zu\n",
-           entry, segments.size(), dynsyms.size(), imports.size(),
+    // --- Relocate the parsed addresses to the load bias ---
+    // Parsing works on the file's own vaddrs (vaddr_ptr depends on that), so the
+    // bias goes on at the end, in one place.
+    if (bias) {
+        entry += bias;
+        for (auto& s : segments) {
+            s.vaddr += bias;
+        }
+        for (auto& r : relocs) {
+            r.offset += bias;
+        }
+        for (auto& a : init_array) {
+            a += bias;
+        }
+        for (auto& s : dynsyms) {
+            if (s.shndx != SHN_UNDEF) {
+                s.value += bias;
+            }
+        }
+    }
+
+    printf("[elf] %s: entry=0x%x bias=0x%x segments=%zu dynsyms=%zu imports=%zu relocs=%zu init=%zu\n",
+           name.c_str(), entry, bias, segments.size(), dynsyms.size(), imports.size(),
            relocs.size(), init_array.size());
     return true;
 }

@@ -64,6 +64,51 @@ void str_ctor_char(Cpu& c) {
     string_construct(c, obj, u16);
 }
 
+// Read a String object back into UTF-16.
+std::vector<uint16_t> string_read(Cpu& c, uint32_t obj) {
+    std::vector<uint16_t> u16;
+    if (!obj) {
+        return u16;
+    }
+    uint32_t pv = c.read_u32(obj + STR_PVAL), len = c.read_u32(obj + STR_LEN);
+    for (uint32_t i = 0; i < len && i < 65536; i++) {
+        uint16_t ch;
+        c.read_mem(pv + i * 2, &ch, 2);
+        u16.push_back(ch);
+    }
+    return u16;
+}
+
+// Osp::Base::String::String()  -- empty string. Leaving this a stub handed the
+// caller an uninitialised object, and the garbage __pValue reached Io::File.
+void str_ctor_empty(Cpu& c) {
+    string_construct(c, c.arg32(0), {});
+    c.set_ret32(c.arg32(0));
+}
+// Osp::Base::String::String(const String&)
+void str_ctor_copy(Cpu& c) {
+    string_construct(c, c.arg32(0), string_read(c, c.arg32(1)));
+    c.set_ret32(c.arg32(0));
+}
+// Osp::Base::String::Append(const String&) / operator=(const String&)
+void str_append(Cpu& c) {
+    std::vector<uint16_t> u16 = string_read(c, c.arg32(0));
+    std::vector<uint16_t> add = string_read(c, c.arg32(1));
+    u16.insert(u16.end(), add.begin(), add.end());
+    string_construct(c, c.arg32(0), u16);
+    c.set_ret32(0);
+}
+void str_assign(Cpu& c) {
+    string_construct(c, c.arg32(0), string_read(c, c.arg32(1)));
+    c.set_ret32(c.arg32(0));
+}
+void str_clear(Cpu& c) {
+    string_construct(c, c.arg32(0), {});
+    c.set_ret32(0);
+}
+void str_getlength(Cpu& c) { c.set_ret32(c.read_u32(c.arg32(0) + STR_LEN)); }
+void str_ispointer(Cpu& c) { c.set_ret32(c.read_u32(c.arg32(0) + STR_PVAL)); } // GetPointer()
+
 // Osp::Base::String::~String()  -- bump allocator: nothing to free
 void str_dtor(Cpu& c) { c.set_ret32(0); }
 
@@ -279,6 +324,15 @@ void register_osp() {
     register_handler("_ZN3Osp4Base6StringC2EPKw", str_ctor_wchar);
     register_handler("_ZN3Osp4Base6StringC1EPKc", str_ctor_char); // String(char const*)
     register_handler("_ZN3Osp4Base6StringC2EPKc", str_ctor_char);
+    register_handler("_ZN3Osp4Base6StringC1Ev", str_ctor_empty); // String()
+    register_handler("_ZN3Osp4Base6StringC2Ev", str_ctor_empty);
+    register_handler("_ZN3Osp4Base6StringC1ERKS1_", str_ctor_copy); // String(const String&)
+    register_handler("_ZN3Osp4Base6StringC2ERKS1_", str_ctor_copy);
+    register_handler("_ZN3Osp4Base6String6AppendERKS1_", str_append);
+    register_handler("_ZN3Osp4Base6StringaSERKS1_", str_assign);
+    register_handler("_ZN3Osp4Base6String5ClearEv", str_clear);
+    register_handler("_ZNK3Osp4Base6String9GetLengthEv", str_getlength);
+    register_handler("_ZNK3Osp4Base6String10GetPointerEv", str_ispointer);
     register_handler("_ZN3Osp4Base6StringD1Ev", str_dtor); // ~String()
     register_handler("_ZN3Osp4Base6StringD2Ev", str_dtor);
 

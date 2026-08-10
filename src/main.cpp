@@ -23,6 +23,7 @@
 #include "control.h"
 #include "cpu.h"
 #include "elf_loader.h"
+#include "guest.h"
 #include "hle/dispatch.h"
 namespace fs = std::filesystem;
 
@@ -230,7 +231,7 @@ void audio_pump(Cpu& cpu) {
 std::map<std::string, uint64_t> g_aud_hits;
 void aud_count(Cpu& c) {
     uint32_t off = 0;
-    std::string n = c.img ? c.img->nearest_symbol(c.reg(UC_ARM_REG_PC) & ~1u, &off) : std::string();
+    std::string n = c.symbolize(c.reg(UC_ARM_REG_PC) & ~1u, &off);
     uint64_t k = ++g_aud_hits[n];
     if (k <= 2) {
         printf("%s [aud] %s call #%llu\n", hle::log_ts(), hle::demangle(n).c_str(),
@@ -632,11 +633,13 @@ int main(int argc, char** argv) {
          cxxopts::value<int>()->default_value("0"))                                        //
         ("l,locale", "system locale override, e.g. fre or fre_FR (or env BADA_LOCALE)",
          cxxopts::value<std::string>()->default_value(""))   //
+        ("libstdcxx", "map this guest libstdc++.so instead of the HLE stdc++ (or env BADA_LIBSTDCXX)",
+         cxxopts::value<std::string>()->default_value(""))   //
         ("h,help", "show this help");
     opts.parse_positional({"input", "app-id", "max-frames"});
     opts.positional_help("<app-dir-or-exe> [AppId] [maxFrames]");
 
-    std::string input, appid, locale;
+    std::string input, appid, locale, libstdcxx;
     int max_frames = 0;
     try {
         auto res = opts.parse(argc, argv);
@@ -648,6 +651,7 @@ int main(int argc, char** argv) {
         appid = res["app-id"].as<std::string>();
         max_frames = res["max-frames"].as<int>();
         locale = res["locale"].as<std::string>();
+        libstdcxx = res["libstdcxx"].as<std::string>();
     } catch (const std::exception& e) {
         printf("arg error: %s\n%s\n", e.what(), opts.help().c_str());
         return 2;
@@ -655,6 +659,11 @@ int main(int argc, char** argv) {
     if (locale.empty()) {
         if (const char* e = getenv("BADA_LOCALE")) {
             locale = e;
+        }
+    }
+    if (libstdcxx.empty()) {
+        if (const char* e = getenv("BADA_LIBSTDCXX")) {
+            libstdcxx = e;
         }
     }
     hle::set_locale(locale); // no-op when empty -> keeps the eng/US default
@@ -729,8 +738,23 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // ---- Optional: the real guest libstdc++ (--libstdcxx / BADA_LIBSTDCXX) ----
+    // The bada SDK ships the ARM libstdc++.so.6.0.12 these apps were linked
+    // against. Mapping it makes the app's std::* imports run the real code, so
+    // the layouts match by construction -- the guest inlines half of
+    // std::string and reads its _Rep header directly.
+    ElfImage libcxx;
+    ElfImage* libcxx_p = nullptr;
+    if (!libstdcxx.empty()) {
+        if (!libcxx.load(libstdcxx, err, guest::LIB_BASE)) {
+            printf("libstdc++ load failed: %s\n", err.c_str());
+            return 1;
+        }
+        libcxx_p = &libcxx;
+    }
+
     Cpu cpu;
-    if (!cpu.init(img, err)) {
+    if (!cpu.init(img, err, libcxx_p)) {
         printf("cpu init failed: %s\n", err.c_str());
         return 1;
     }
