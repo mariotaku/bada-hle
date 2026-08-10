@@ -329,7 +329,12 @@ void c_fopen(Cpu& c) {
     bool writing = mode.find('w') != std::string::npos || mode.find('a') != std::string::npos;
     std::string host = writing ? write_path(path) : resolve(path);
     if (host.empty()) {
-        printf("[io] fopen(\"%s\") NOT FOUND\n", path.c_str());
+        // Name the caller: which loader gave up on a file tells you more than
+        // the missing name does.
+        uint32_t off = 0;
+        std::string who = c.symbolize(c.reg(UC_ARM_REG_LR) & ~1u, &off);
+        printf("[io] fopen(\"%s\") NOT FOUND  <- %s+0x%x\n", path.c_str(),
+               who.empty() ? "?" : hle::demangle(who).c_str(), off);
         c.set_ret32(0);
         return;
     }

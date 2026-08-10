@@ -248,11 +248,48 @@ void systemtime_getticks(Cpu& c) {
     c.set_ret32(0);
 }
 
+// --- Osp::Base::DateTime / TimeSpan ---
+// TimeSpan has a virtual dtor, so: vptr@0, pad, __ticks@8 (ms). DateTime holds a
+// TmDateTime; the games only build one and read GetTime() off it, so back it
+// with the host clock and keep the guest side opaque.
+constexpr uint32_t TS_TICKS = 8;
+void datetime_ctor(Cpu& c) {
+    uint32_t o = c.arg32(0);
+    if (o) {
+        c.write_u32(o, c.noop_vtable());
+    }
+    c.set_ret32(o);
+}
+// DateTime::GetTime() const -> TimeSpan by value: r0 = &ret, r1 = this.
+void datetime_gettime(Cpu& c) {
+    uint32_t ret = c.arg32(0);
+    time_t now = time(nullptr);
+    struct tm t {};
+#ifdef _WIN32
+    localtime_s(&t, &now);
+#else
+    localtime_r(&now, &t);
+#endif
+    int64_t ms = ((int64_t)t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec) * 1000;
+    c.write_u32(ret, c.noop_vtable());
+    c.write_u32(ret + TS_TICKS, (uint32_t)ms);
+    c.write_u32(ret + TS_TICKS + 4, (uint32_t)(ms >> 32));
+    c.set_ret32(ret);
+}
+void timespan_getms(Cpu& c) {
+    uint32_t o = c.arg32(0);
+    c.set_ret64((uint64_t)c.read_u32(o + TS_TICKS) |
+                ((uint64_t)c.read_u32(o + TS_TICKS + 4) << 32));
+}
+
 // Application::GetAppFrame() -> IAppFrame whose GetFrame() (vtable slot 9) returns
 // a Frame (Container). Frame::AddControl (slot 24) and AppFrame's other slots fall
 // through to the no-op vtable, returning 0 == E_SUCCESS.
 uint32_t g_appframe = 0, g_frame = 0;
 void frame_getframe(Cpu& c) { c.set_ret32(g_frame); }
+// Application::GetInstance() -- the app object the factory built. Returning 0
+// here hands the caller a null `this`.
+void app_getinstance(Cpu& c) { c.set_ret32(c.app_instance); }
 void app_getappframe(Cpu& c) {
     if (!g_appframe) {
         g_frame = c.make_stub_object(256, 64);                  // the Frame/Container
@@ -347,6 +384,13 @@ void register_osp() {
     register_handler("_ZN3Osp3App11ApplicationC2Ev", stub_ctor); // Application()
     register_handler("_ZN3Osp3App11ApplicationC1Ev", stub_ctor);
     register_handler("_ZNK3Osp3App11Application11GetAppFrameEv", app_getappframe);
+    register_handler("_ZN3Osp3App11Application11GetInstanceEv", app_getinstance);
+    register_handler("_ZN3Osp4Base8DateTimeC1Ev", datetime_ctor);
+    register_handler("_ZN3Osp4Base8DateTimeC2Ev", datetime_ctor);
+    register_handler("_ZNK3Osp4Base8DateTime7GetTimeEv", datetime_gettime);
+    register_handler("_ZNK3Osp4Base8TimeSpan15GetMillisecondsEv", timespan_getms);
+    register_handler("_ZN3Osp4Base8TimeSpanD1Ev", str_dtor);
+    register_handler("_ZN3Osp4Base8TimeSpanD2Ev", str_dtor);
     register_handler("_ZN3Osp2Ui8Controls4FormC1Ev", stub_ctor); // Form()
     register_handler("_ZN3Osp2Ui8Controls4FormC2Ev", stub_ctor);
     register_handler("_ZN3Osp2Ui8Controls4Form9ConstructEm", ret_ok); // Form::Construct(ulong)

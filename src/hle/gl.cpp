@@ -447,7 +447,15 @@ void g1_texsubimage2d(Cpu& c) {
     glTexSubImage2D(tgt, lvl, x, y, w, h, fmt, type, p);
 }
 void g1_pixelstorei(Cpu& c) { glPixelStorei(c.arg32(0), c.arg32(1)); }
-void g1_geterror(Cpu& c) { c.set_ret32(glGetError()); }
+void g1_geterror(Cpu& c) {
+    GLenum e = glGetError();
+    static int logged = 0;
+    if (e && logged < 8) {
+        logged++;
+        printf("[gl] glGetError -> 0x%x\n", e);
+    }
+    c.set_ret32(e);
+}
 // GL_OES_framebuffer_object -> desktop ARB/core FBOs. The OES tokens share the
 // EXT/core values, so the arguments pass straight through. Older drivers only
 // export the EXT names, so fall back to those.
@@ -597,6 +605,26 @@ void g1_drawarrays(Cpu& c) {
     GLenum m = c.arg32(0);
     GLint f = c.arg32(1);
     GLsizei n = c.arg32(2);
+    static int dbg = getenv("BADA_GLDBG") ? 3 : 0;
+    if (dbg) {
+        dbg--;
+        GLint tex = 0, vp[4] = {0, 0, 0, 0};
+        GLfloat mv[16], pr[16], col[4];
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
+        glGetIntegerv(GL_VIEWPORT, vp);
+        glGetFloatv(GL_MODELVIEW_MATRIX, mv);
+        glGetFloatv(GL_PROJECTION_MATRIX, pr);
+        glGetFloatv(GL_CURRENT_COLOR, col);
+        printf("[gldbg] draw mode=0x%x first=%d count=%d tex=%d tex2d=%d blend=%d depth=%d\n",
+               m, f, n, tex, glIsEnabled(GL_TEXTURE_2D), glIsEnabled(GL_BLEND),
+               glIsEnabled(GL_DEPTH_TEST));
+        printf("[gldbg]  vp=%d,%d,%d,%d color=%.2f,%.2f,%.2f,%.2f\n", vp[0], vp[1], vp[2], vp[3],
+               col[0], col[1], col[2], col[3]);
+        printf("[gldbg]  proj  %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f\n", pr[0], pr[5], pr[10],
+               pr[15], pr[12], pr[13], pr[14], pr[1]);
+        printf("[gldbg]  model %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f\n", mv[0], mv[5], mv[10],
+               mv[15], mv[12], mv[13], mv[14], mv[1]);
+    }
     GLint save_abuf = 0;
     glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &save_abuf);
     ff_bind_all(c, f + n);
