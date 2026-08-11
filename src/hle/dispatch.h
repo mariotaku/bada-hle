@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <string>
 
 class Cpu;
@@ -36,6 +37,12 @@ void register_gl();
 void register_osp();
 void register_io();
 void register_stdcxx();
+void register_ui();
+
+// Osp::Base::String <-> host string, on a guest String object (osp.cpp). The UI
+// mock builds and reads them for SetText/GetText.
+void osp_string_set(Cpu& c, uint32_t obj, const std::string& utf8);
+std::string osp_string_get(Cpu& c, uint32_t obj);
 void set_locale(const std::string& spec); // override reported system locale (--locale / BADA_LOCALE)
 
 // Per-frame pump (osp.cpp): fires the video player's OnPlayerEndOfClip listener
@@ -65,5 +72,8 @@ uint64_t log_ms();  // ms since the first call (process start)
 const char* log_ts(); // log_ms(), right-aligned for a line prefix ("   1234")
 
 void gl_set_window(void* sdl_window); // for sglSwapBuffers -> SDL_GL_SwapWindow
+// Runs just before each buffer swap. The app calls sglSwapBuffers itself, so
+// this is the only place a host overlay can land inside the guest's frame.
+void gl_set_preswap(std::function<void(Cpu&)> fn);
 
 } // namespace hle

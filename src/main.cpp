@@ -25,6 +25,7 @@
 #include "elf_loader.h"
 #include "guest.h"
 #include "hle/dispatch.h"
+#include "ui_overlay.h"
 namespace fs = std::filesystem;
 
 // ---- stdin command interface (for scripted control: screenshots, quit) ----
@@ -417,6 +418,37 @@ std::string run_command(Cpu& cpu, SDL_Window* win, std::string c, bool& quit) {
                                               : TK_PRESSED;
         feed_touch(cpu, win, kind, x, y);
         return "ok";
+    } else if (verb == "type") {
+        // Type into a mocked UI control (see hle/ui.h). Real SDL events, so this
+        // drives exactly the path a person at the keyboard does. A trailing
+        // "\n" presses Return, which takes the control's confirming button.
+        if (!overlay::active()) {
+            return "no UI control is on screen";
+        }
+        std::string text = arg;
+        bool enter = false;
+        if (text.size() >= 2 && text.compare(text.size() - 2, 2, "\\n") == 0) {
+            text.resize(text.size() - 2);
+            enter = true;
+        }
+        for (char ch : text) {
+            SDL_Event e{};
+            e.type = SDL_TEXTINPUT;
+            e.text.text[0] = ch;
+            e.text.text[1] = 0;
+            SDL_PushEvent(&e);
+        }
+        if (enter) {
+            SDL_Event d{};
+            d.type = SDL_KEYDOWN;
+            d.key.keysym.sym = SDLK_RETURN;
+            SDL_PushEvent(&d);
+            SDL_Event u{};
+            u.type = SDL_KEYUP;
+            u.key.keysym.sym = SDLK_RETURN;
+            SDL_PushEvent(&u);
+        }
+        return "ok";
     } else if (verb == "gesture") {
         std::vector<int> pts;
         std::istringstream is(arg);
@@ -790,6 +822,9 @@ int main(int argc, char** argv) {
                                                                                                                               : "es/other");
     }
     hle::gl_set_window(win); // sglSwapBuffers -> SDL_GL_SwapWindow
+    overlay::init(win);
+    // The app owns the swap, so the overlay draws from inside sglSwapBuffers.
+    hle::gl_set_preswap([win](Cpu&) { overlay::draw(win); });
 
     // Clear once so the window is visibly alive before we start the guest.
     glClearColor(0.1f, 0.1f, 0.12f, 1.0f);
@@ -1071,7 +1106,12 @@ int main(int argc, char** argv) {
             while (SDL_PollEvent(&ev)) {
                 if (ev.type == SDL_QUIT) {
                     running = false;
-                } else if (ev.type == SDL_MOUSEBUTTONDOWN && ev.button.button == SDL_BUTTON_LEFT) {
+                    continue;
+                }
+                if (overlay::handle_event(ev)) {
+                    continue; // a mocked control has focus; the guest sees nothing
+                }
+                if (ev.type == SDL_MOUSEBUTTONDOWN && ev.button.button == SDL_BUTTON_LEFT) {
                     g_mouse_down = true;
                     feed_touch(cpu, win, TK_PRESSED, ev.button.x, ev.button.y);
                 } else if (ev.type == SDL_MOUSEMOTION && g_mouse_down) {
@@ -1146,6 +1186,7 @@ int main(int argc, char** argv) {
                 glClear(GL_COLOR_BUFFER_BIT);
                 SDL_GL_SwapWindow(win);
             }
+            overlay::pump(cpu);        // replay mocked-UI input into the app
             hle::user_event_pump(cpu); // deliver Control::SendUserEvent posts
             hle::player_pump(cpu);     // signal no-op video clips as ended (intro skip)
             audio_pump(cpu);       // AudioOut buffer-end heartbeat for the guest mixer

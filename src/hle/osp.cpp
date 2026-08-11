@@ -66,6 +66,26 @@ void str_ctor_char(Cpu& c) {
     string_construct(c, obj, u16);
 }
 
+// Osp::Graphics::Rectangle: vptr@0 (it has virtuals), x@4, y@8, width@12,
+// height@16. Stubbed, its ctor left the object uninitialised and every control
+// built from one got a garbage rect.
+void rect_ctor4(Cpu& c) {
+    uint32_t o = c.arg32(0);
+    c.write_u32(o, c.noop_vtable());
+    for (int i = 0; i < 4; i++) {
+        c.write_u32(o + 4 + i * 4, c.arg32(1 + i));
+    }
+    c.set_ret32(o);
+}
+void rect_ctor0(Cpu& c) {
+    uint32_t o = c.arg32(0);
+    c.write_u32(o, c.noop_vtable());
+    for (int i = 0; i < 4; i++) {
+        c.write_u32(o + 4 + i * 4, 0);
+    }
+    c.set_ret32(o);
+}
+
 // Read a String object back into UTF-16.
 std::vector<uint16_t> string_read(Cpu& c, uint32_t obj) {
     std::vector<uint16_t> u16;
@@ -424,6 +444,12 @@ void register_osp() {
     register_handler("_ZN3Osp3App11Application11GetInstanceEv", app_getinstance);
     register_handler("_ZNK3Osp2Ui7Control13SendUserEventElPKNS_4Base10Collection5IListE",
                      control_senduserevent);
+    register_handler("_ZN3Osp8Graphics9RectangleC1Eiiii", rect_ctor4);
+    register_handler("_ZN3Osp8Graphics9RectangleC2Eiiii", rect_ctor4);
+    register_handler("_ZN3Osp8Graphics9RectangleC1Ev", rect_ctor0);
+    register_handler("_ZN3Osp8Graphics9RectangleC2Ev", rect_ctor0);
+    register_handler("_ZN3Osp8Graphics9RectangleD1Ev", str_dtor);
+    register_handler("_ZN3Osp8Graphics9RectangleD2Ev", str_dtor);
     register_handler("_ZN3Osp4Base8DateTimeC1Ev", datetime_ctor);
     register_handler("_ZN3Osp4Base8DateTimeC2Ev", datetime_ctor);
     register_handler("_ZNK3Osp4Base8DateTime7GetTimeEv", datetime_gettime);
@@ -591,6 +617,14 @@ void player_pump(Cpu& cpu) {
             cpu.run_guest(p.end_cb, {p.listener}, ret);
         }
     }
+}
+
+void osp_string_set(Cpu& c, uint32_t obj, const std::string& utf8) {
+    string_construct(c, obj, std::vector<uint16_t>(utf8.begin(), utf8.end()));
+}
+std::string osp_string_get(Cpu& c, uint32_t obj) {
+    std::vector<uint16_t> u16 = string_read(c, obj);
+    return std::string(u16.begin(), u16.end()); // ASCII is all these apps use
 }
 
 bool touch_listener(uint32_t& listener, uint32_t& source) {

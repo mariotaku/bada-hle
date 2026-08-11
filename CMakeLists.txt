@@ -53,6 +53,8 @@ add_executable(bada-hle
     src/hle/osp.cpp
     src/hle/io.cpp
     src/hle/stdcxx.cpp
+    src/hle/ui.cpp
+    src/ui_overlay.cpp
 )
 
 target_include_directories(bada-hle PRIVATE src ${SDL2_INCLUDE_DIRS} ${SDL2_IMAGE_INCLUDE_DIRS} ${UNICORN_INCLUDE_DIRS})

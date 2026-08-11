@@ -6,6 +6,7 @@
 // the GL 2.0+/glext typedefs and tokens we resolve via SDL_GL_GetProcAddress.
 #include <SDL2/SDL_opengl.h>
 #include <algorithm>
+#include <functional>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -712,7 +713,11 @@ void egl_getconfigattrib(Cpu& c) {
     }
     c.set_ret32(EGL_TRUE_);
 }
+std::function<void(Cpu&)> g_preswap; // host overlay, drawn into the guest's frame
 void egl_swapbuffers(Cpu& c) {
+    if (g_preswap) {
+        g_preswap(c); // the app owns the swap, so this is the only seam for it
+    }
     if (g_window) {
         SDL_GL_SwapWindow(g_window); // present to the live window (eyeball)
     }
@@ -723,6 +728,7 @@ void egl_swapbuffers(Cpu& c) {
 
 namespace hle {
 void gl_set_window(void* w) { g_window = (SDL_Window*)w; }
+void gl_set_preswap(std::function<void(Cpu&)> fn) { g_preswap = std::move(fn); }
 
 void register_gl() {
     register_handler("glClearColor_2", gl_clearcolor);
