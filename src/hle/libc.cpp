@@ -179,6 +179,40 @@ void h_memchr(Cpu& c) {
     }
     c.set_ret32(0);
 }
+void h_strspn(Cpu& c) {
+    c.set_ret32((uint32_t)c.read_cstr(c.arg32(0)).find_first_not_of(c.read_cstr(c.arg32(1))));
+}
+void h_strcspn(Cpu& c) {
+    std::string s = c.read_cstr(c.arg32(0));
+    size_t p = s.find_first_of(c.read_cstr(c.arg32(1)));
+    c.set_ret32((uint32_t)(p == std::string::npos ? s.size() : p));
+}
+// strtok keeps its cursor between calls, as guest addresses.
+void h_strtok(Cpu& c) {
+    static uint32_t save = 0;
+    uint32_t s = c.arg32(0) ? c.arg32(0) : save;
+    if (!s) {
+        c.set_ret32(0);
+        return;
+    }
+    std::string delim = c.read_cstr(c.arg32(1));
+    std::string str = c.read_cstr(s);
+    size_t b = str.find_first_not_of(delim);
+    if (b == std::string::npos) {
+        save = 0;
+        c.set_ret32(0);
+        return;
+    }
+    size_t e = str.find_first_of(delim, b);
+    if (e == std::string::npos) {
+        save = 0;
+    } else {
+        uint8_t z = 0;
+        c.write_mem(s + (uint32_t)e, &z, 1); // terminate this token in place
+        save = s + (uint32_t)e + 1;
+    }
+    c.set_ret32(s + (uint32_t)b);
+}
 void h_atol(Cpu& c) { c.set_ret32((uint32_t)atol(c.read_cstr(c.arg32(0)).c_str())); }
 
 // ---- time ----
@@ -400,6 +434,17 @@ void h_sinf(Cpu& c) { c.set_retf32(sinf(c.argf32(0))); }
 void h_cosf(Cpu& c) { c.set_retf32(cosf(c.argf32(0))); }
 void h_sqrtf(Cpu& c) { c.set_retf32(sqrtf(c.argf32(0))); }
 void h_sqrt(Cpu& c) { c.set_retf64(sqrt(c.argf64(0))); }
+void h_floorf(Cpu& c) { c.set_retf32(floorf(c.argf32(0))); }
+void h_ceilf(Cpu& c) { c.set_retf32(ceilf(c.argf32(0))); }
+void h_fmodf(Cpu& c) { c.set_retf32(fmodf(c.argf32(0), c.argf32(1))); }
+void h_powf(Cpu& c) { c.set_retf32(powf(c.argf32(0), c.argf32(1))); }
+void h_atan2f(Cpu& c) { c.set_retf32(atan2f(c.argf32(0), c.argf32(1))); }
+void h_asinf(Cpu& c) { c.set_retf32(asinf(c.argf32(0))); }
+void h_acosf(Cpu& c) { c.set_retf32(acosf(c.argf32(0))); }
+void h_atanf(Cpu& c) { c.set_retf32(atanf(c.argf32(0))); }
+void h_expf(Cpu& c) { c.set_retf32(expf(c.argf32(0))); }
+void h_logf(Cpu& c) { c.set_retf32(logf(c.argf32(0))); }
+void h_fabsf(Cpu& c) { c.set_retf32(fabsf(c.argf32(0))); }
 void h_floor(Cpu& c) { c.set_retf64(floor(c.argf64(0))); }
 void h_ceil(Cpu& c) { c.set_retf64(ceil(c.argf64(0))); }
 void h_pow(Cpu& c) { c.set_retf64(pow(c.argf64(0), c.argf64(1))); }
@@ -539,6 +584,13 @@ void h_towlower(Cpu& c) {
 } // namespace
 
 namespace hle {
+std::string format_args(Cpu& c, const std::string& fmt, int first_arg) {
+    int idx = first_arg;
+    auto next = [&]() { return c.arg32(idx++); };
+    auto nextd = [&]() { if (idx & 1) { idx++; } uint64_t b = (uint64_t)c.arg32(idx) | ((uint64_t)c.arg32(idx + 1) << 32); idx += 2; double d; memcpy(&d, &b, 8); return d; };
+    return fmt_core(c, fmt, next, nextd);
+}
+
 void register_libc() {
     register_handler("malloc", h_alloc);
     register_handler("_Z11Osp_allocExjPKci", h_alloc);       // Osp_allocEx(size,file,line)
@@ -600,6 +652,17 @@ void register_libc() {
     register_handler("cosf", h_cosf);
     register_handler("sqrtf", h_sqrtf);
     register_handler("sqrt", h_sqrt);
+    register_handler("floorf", h_floorf);
+    register_handler("ceilf", h_ceilf);
+    register_handler("fmodf", h_fmodf);
+    register_handler("powf", h_powf);
+    register_handler("atan2f", h_atan2f);
+    register_handler("asinf", h_asinf);
+    register_handler("acosf", h_acosf);
+    register_handler("atanf", h_atanf);
+    register_handler("expf", h_expf);
+    register_handler("logf", h_logf);
+    register_handler("fabsf", h_fabsf);
     register_handler("floor", h_floor);
     register_handler("ceil", h_ceil);
     register_handler("pow", h_pow);

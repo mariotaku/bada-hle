@@ -258,11 +258,26 @@ std::deque<GestureStep> g_gesture; // scripted multi-point gesture, one step/fra
 
 // Deliver one touch event through the bada listener. wx,wy are window pixels.
 void feed_touch(Cpu& cpu, SDL_Window* win, int kind, int wx, int wy) {
-    if (!g_glesform || !g_on[kind] || !g_pt_obj) {
+    // Two routes to the same event. Fruit Ninja's GlesForm overrides land at
+    // fixed addresses we resolved by name; anything else goes through whatever
+    // ITouchEventListener it registered, dispatched via its vtable.
+    static const int kVtSlot[3] = {2, 5, 4}; // pressed, moved, released
+    uint32_t listener = 0, source = 0;
+    uint32_t fn = 0, self = 0;
+    if (g_glesform && g_on[kind]) {
+        fn = g_on[kind];
+        self = g_glesform;
+        source = g_glesform;
+    } else if (hle::touch_listener(listener, source)) {
+        uint32_t vt = cpu.read_u32(listener);
+        fn = vt ? cpu.read_u32(vt + (uint32_t)kVtSlot[kind] * 4) : 0;
+        self = listener;
+    }
+    if (!fn || !g_pt_obj) {
         static bool warned = false;
         if (!warned) {
             warned = true;
-            printf("[touch] ignored: GlesForm/handlers not captured (non-FruitNinja?)\n");
+            printf("[touch] ignored: no touch listener registered by the app\n");
         }
         return;
     }
@@ -276,8 +291,8 @@ void feed_touch(Cpu& cpu, SDL_Window* win, int kind, int wx, int wy) {
     cpu.write_u32(g_pt_obj + 8, (uint32_t)dy); // Osp::Graphics::Point.y (@+8)
     cpu.write_u32(g_pt_obj + 12, 0);
     uint32_t ret = 0;
-    // OnTouch*(this=form, source=form, &currentPosition, &touchInfo)
-    cpu.run_guest(g_on[kind], {g_glesform, g_glesform, g_pt_obj, g_ti_obj}, ret);
+    // OnTouch*(this, source, &currentPosition, &touchInfo)
+    cpu.run_guest(fn, {self, source, g_pt_obj, g_ti_obj}, ret);
 }
 
 // Deliver an app-lifecycle transition (background/foreground) to the guest app,
@@ -832,6 +847,11 @@ int main(int argc, char** argv) {
 
     hle::set_package_root(root);
 
+    // Touch event arguments, shared by both delivery routes (see feed_touch).
+    // Every app needs these, not just the one with a named GlesForm.
+    g_pt_obj = cpu.alloc(16);                    // Osp::Graphics::Point (x@+4, y@+8)
+    g_ti_obj = cpu.make_stub_object(32);         // TouchEventInfo (GetPointId() only)
+
     if (exe.find("FruitNinja") != std::string::npos) {
         // The TTF glyph-atlas page's texture ([page+0x40]) comes out garbage
         // (atlas/texture subsystem not fully wired). Skip *garbage* atlas
@@ -856,8 +876,6 @@ int main(int argc, char** argv) {
             "_ZN8GlesForm12OnTouchMovedERKN3Osp2Ui7ControlERKNS0_8Graphics5PointERKNS1_14TouchEventInfoE");
         g_on[TK_RELEASED] = img.resolve(
             "_ZN8GlesForm15OnTouchReleasedERKN3Osp2Ui7ControlERKNS0_8Graphics5PointERKNS1_14TouchEventInfoE");
-        g_pt_obj = cpu.alloc(16); // Osp::Graphics::Point (x@+4, y@+8)
-        g_ti_obj = cpu.alloc(16); // dummy TouchEventInfo (only GetPointId() is called)
         uint32_t gctor = img.resolve("_ZN8GlesFormC1EP10FruitNinja");
         if (gctor) {
             cpu.patch(gctor, [](Cpu& c) -> bool {

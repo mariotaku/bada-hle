@@ -176,6 +176,14 @@ void bb_construct(Cpu& c) {
     g_bufs[o] = {data, cap, 0, cap};
     c.set_ret32(0);
 }
+// ByteBuffer::Construct(const ByteBuffer&) -- bada shares the source's storage,
+// so copy the descriptor rather than the bytes.
+void bb_construct_copy(Cpu& c) {
+    auto src = g_bufs.find(c.arg32(1));
+    g_bufs[c.arg32(0)] = src == g_bufs.end() ? Buf{} : src->second;
+    c.set_ret32(0);
+}
+void bb_dtor(Cpu& c) { c.set_ret32(0); } // bump allocator: nothing to free
 void bb_getpointer(Cpu& c) { c.set_ret32(g_bufs.count(c.arg32(0)) ? g_bufs[c.arg32(0)].data : 0); }
 void bb_getbyte(Cpu& c) {
     auto it = g_bufs.find(c.arg32(0));
@@ -426,6 +434,17 @@ void c_ferror(Cpu& c) {
     FILE* f = cf(c.arg32(0));
     c.set_ret32(f ? (uint32_t)ferror(f) : 1);
 }
+// fprintf(FILE*, fmt, ...). An unknown handle is the guest's stdout/stderr --
+// echo it, so the app's own logging shows up.
+void c_fprintf(Cpu& c) {
+    std::string out = hle::format_args(c, c.read_cstr(c.arg32(1)), 2);
+    if (FILE* f = cf(c.arg32(0))) {
+        fwrite(out.data(), 1, out.size(), f);
+    } else {
+        printf("[app] %s", out.c_str());
+    }
+    c.set_ret32((uint32_t)out.size());
+}
 void c_fflush(Cpu& c) {
     FILE* f = cf(c.arg32(0));
     c.set_ret32(f ? (uint32_t)fflush(f) : 0);
@@ -549,6 +568,9 @@ void register_io() {
     register_handler("_ZN3Osp4Base10ByteBufferC1Ev", bb_ctor);
     register_handler("_ZN3Osp4Base10ByteBufferC2Ev", bb_ctor);
     register_handler("_ZN3Osp4Base10ByteBuffer9ConstructEi", bb_construct);
+    register_handler("_ZN3Osp4Base10ByteBuffer9ConstructERKS1_", bb_construct_copy);
+    register_handler("_ZN3Osp4Base10ByteBufferD1Ev", bb_dtor);
+    register_handler("_ZN3Osp4Base10ByteBufferD2Ev", bb_dtor);
     register_handler("_ZNK3Osp4Base10ByteBuffer10GetPointerEv", bb_getpointer);
     register_handler("_ZNK3Osp4Base10ByteBuffer7GetByteEiRh", bb_getbyte);
     register_handler("_ZN3Osp4Base10ByteBuffer7SetByteEh", bb_setbyte);
@@ -579,6 +601,7 @@ void register_io() {
     register_handler("feof", c_feof);
     register_handler("ferror", c_ferror);
     register_handler("fflush", c_fflush);
+    register_handler("fprintf", c_fprintf);
     register_handler("fclose", c_fclose);
 
     register_handler("open", c_open);

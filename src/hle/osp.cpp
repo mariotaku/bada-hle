@@ -299,6 +299,25 @@ void app_getinstance(Cpu& c) { c.set_ret32(c.app_instance); }
 // PvZ starts its whole resource load this way (TitleScreen::Update ->
 // SendStartLoading -> SendUserEvent(0x22b)), so a no-op stub left it on a black
 // screen forever.
+// Control::AddTouchEventListener(const ITouchEventListener&) -- remember the
+// listener and the control that owns it, so the host can deliver touches the
+// way bada does: straight through the listener's vtable. This is the portable
+// route; the GlesForm hook in main.cpp only knows Fruit Ninja's own class.
+//
+// ITouchEventListener derives from IEventListener, whose only virtual is its
+// destructor, so the vtable is:
+//   0 ~D1, 1 ~D0, 2 OnTouchPressed, 3 OnTouchLongPressed, 4 OnTouchReleased,
+//   5 OnTouchMoved, 6 OnTouchDoublePressed, 7 OnTouchFocusIn, 8 OnTouchFocusOut
+uint32_t g_touch_listener = 0, g_touch_source = 0;
+void control_addtouchlistener(Cpu& c) {
+    if (!g_touch_listener) {
+        g_touch_source = c.arg32(0);
+        g_touch_listener = c.arg32(1);
+        printf("[touch] listener @ 0x%x on control 0x%x\n", g_touch_listener, g_touch_source);
+    }
+    c.set_ret32(0);
+}
+
 struct UserEvent {
     uint32_t id;
     uint32_t args;
@@ -437,7 +456,8 @@ void register_osp() {
     // so apps that check it don't bail out of init.
     register_handler("_ZN3Osp2Ui5TouchC1Ev", stub_ctor); // Touch()
     register_handler("_ZN3Osp2Ui5TouchC2Ev", stub_ctor);
-    register_handler("_ZN3Osp2Ui7Control21AddTouchEventListenerERKNS0_19ITouchEventListenerE", ret_ok);
+    register_handler("_ZN3Osp2Ui7Control21AddTouchEventListenerERKNS0_19ITouchEventListenerE",
+                     control_addtouchlistener);
     register_handler("_ZN3Osp2Ui5Touch20SetMultipointEnabledERKNS0_7ControlEb", ret_ok);
     register_handler("_ZNK3Osp2Ui5Touch19IsMultipointEnabledERKNS0_7ControlE", ret_true);
 
@@ -571,6 +591,12 @@ void player_pump(Cpu& cpu) {
             cpu.run_guest(p.end_cb, {p.listener}, ret);
         }
     }
+}
+
+bool touch_listener(uint32_t& listener, uint32_t& source) {
+    listener = g_touch_listener;
+    source = g_touch_source;
+    return g_touch_listener != 0;
 }
 
 // Per frame (main/GL thread): hand queued user events to the app's

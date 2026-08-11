@@ -46,9 +46,17 @@ void player_pump(Cpu& cpu);
 // the app's OnUserEventReceivedN. bada posts these to the UI event loop, so the
 // callback lands on a later frame, not inside the SendUserEvent call.
 void user_event_pump(Cpu& cpu);
+// The ITouchEventListener the app registered with Control::AddTouchEventListener,
+// and the control it was registered on. False when the app registered none.
+bool touch_listener(uint32_t& listener, uint32_t& source);
 void set_package_root(const std::string& root); // .../FruitNinjaBada
 
 std::string demangle(const std::string& name);
+
+// printf-style formatting over guest args (libc.cpp). `first_arg` is the index
+// of the first variadic argument in the integer-register sequence. Shared so the
+// stdio handlers in io.cpp can format without duplicating the conversion code.
+std::string format_args(Cpu& c, const std::string& fmt, int first_arg);
 
 // Log timestamps. Trace lines ([sfx]/[aud]/[trace]/[args]) are prefixed with the
 // milliseconds since process start, so a burst can be read as a timeline (e.g.
