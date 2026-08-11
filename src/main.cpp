@@ -612,6 +612,53 @@ static std::string find_root(const std::string& exe) {
     return exedir;
 }
 
+// Locate the guest libstdc++.so the app was linked against, when no path was
+// given. Looks beside bada-hle, in the package's Bin, then in a bada SDK named
+// by $BADA_SDK. Picks the multilib that matches the app's float ABI -- the same
+// test Cpu::init uses (soft-float binaries import the __aeabi_f* helpers).
+// Returns "" when nothing turned up; main treats that as fatal.
+static std::string find_libstdcxx(const ElfImage& img, const std::string& root,
+                                  std::vector<std::string>* searched) {
+    bool hard = true;
+    for (auto& n : img.imports) {
+        if (n == "__aeabi_fmul" || n == "__aeabi_fadd") {
+            hard = false;
+            break;
+        }
+    }
+    std::vector<std::string> dirs;
+    if (char* base = SDL_GetBasePath()) {
+        dirs.push_back(base);
+        SDL_free(base);
+    }
+    dirs.push_back(root + "/Bin");
+    if (const char* sdk = getenv("BADA_SDK")) {
+        std::string lib = std::string(sdk) + "/Tools/Toolchains/ARM/arm-bada-eabi/lib";
+        dirs.push_back(hard ? lib + "/hard/armv6/vfp" : lib);
+    }
+    // The SDK ships one libstdc++ per multilib under the same name, so a copy
+    // dropped next to bada-hle carries its ABI in the name instead.
+    std::string tagged = hard ? "libstdc++-hard.so" : "libstdc++-soft.so";
+    std::error_code ec;
+    for (std::string& d : dirs) {
+        while (d.size() > 1 && (d.back() == '/' || d.back() == '\\')) {
+            d.pop_back(); // SDL_GetBasePath keeps a trailing separator
+        }
+        for (const std::string& name :
+             {tagged, std::string("libstdc++.so.6.0.12"), std::string("libstdc++.so.6")}) {
+            std::string p = d + "/" + name;
+            if (searched) {
+                searched->push_back(p);
+            }
+            if (fs::exists(p, ec)) {
+                printf("[boot] guest libstdc++ (%s-float): %s\n", hard ? "hard" : "soft", p.c_str());
+                return p;
+            }
+        }
+    }
+    return "";
+}
+
 // Bada device screen (Samsung Wave-class): 480x800 portrait. FruitNinja renders
 // 480x320 landscape, rotated 90 deg on-device. We open the real device size.
 static const int DEV_W = 480;
@@ -633,13 +680,16 @@ int main(int argc, char** argv) {
          cxxopts::value<int>()->default_value("0"))                                        //
         ("l,locale", "system locale override, e.g. fre or fre_FR (or env BADA_LOCALE)",
          cxxopts::value<std::string>()->default_value(""))   //
-        ("libstdcxx", "map this guest libstdc++.so instead of the HLE stdc++ (or env BADA_LIBSTDCXX)",
+        ("libstdcxx", "guest libstdc++.so to map (or env BADA_LIBSTDCXX); found automatically if omitted",
          cxxopts::value<std::string>()->default_value(""))   //
+        ("no-libstdcxx", "do not map a guest libstdc++.so; use the HLE stdc++ instead",
+         cxxopts::value<bool>()->default_value("false"))   //
         ("h,help", "show this help");
     opts.parse_positional({"input", "app-id", "max-frames"});
     opts.positional_help("<app-dir-or-exe> [AppId] [maxFrames]");
 
     std::string input, appid, locale, libstdcxx;
+    bool no_libstdcxx = false;
     int max_frames = 0;
     try {
         auto res = opts.parse(argc, argv);
@@ -652,6 +702,7 @@ int main(int argc, char** argv) {
         max_frames = res["max-frames"].as<int>();
         locale = res["locale"].as<std::string>();
         libstdcxx = res["libstdcxx"].as<std::string>();
+        no_libstdcxx = res["no-libstdcxx"].as<bool>();
     } catch (const std::exception& e) {
         printf("arg error: %s\n%s\n", e.what(), opts.help().c_str());
         return 2;
@@ -738,11 +789,31 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // ---- Optional: the real guest libstdc++ (--libstdcxx / BADA_LIBSTDCXX) ----
+    // ---- The real guest libstdc++ (--libstdcxx / BADA_LIBSTDCXX, else found) ----
     // The bada SDK ships the ARM libstdc++.so.6.0.12 these apps were linked
     // against. Mapping it makes the app's std::* imports run the real code, so
     // the layouts match by construction -- the guest inlines half of
-    // std::string and reads its _Rep header directly.
+    // std::string and reads its _Rep header directly. PvZ does not get past its
+    // loading screen without it, so look for it rather than making every caller
+    // pass a path.
+    if (libstdcxx.empty() && !no_libstdcxx) {
+        std::vector<std::string> searched;
+        libstdcxx = find_libstdcxx(img, root, &searched);
+        if (libstdcxx.empty()) {
+            printf("\nERROR: no guest libstdc++.so found.\n"
+                   "The app's std::* calls need the ARM libstdc++ it was linked against"
+                   " (the bada SDK ships it under Tools/Toolchains/ARM/arm-bada-eabi/lib).\n"
+                   "Give one with --libstdcxx <path>, set BADA_LIBSTDCXX, set BADA_SDK, or"
+                   " copy it next to bada-hle as libstdc++-hard.so / libstdc++-soft.so.\n"
+                   "Looked in:\n");
+            for (const std::string& p : searched) {
+                printf("  %s\n", p.c_str());
+            }
+            printf("(--no-libstdcxx runs on the HLE stdc++ instead; most apps will not"
+                   " get past their loading screen that way.)\n");
+            return 1;
+        }
+    }
     ElfImage libcxx;
     ElfImage* libcxx_p = nullptr;
     if (!libstdcxx.empty()) {

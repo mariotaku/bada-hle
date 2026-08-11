@@ -82,4 +82,23 @@ bada-hle <app-dir-or-exe> [AppId] [maxFrames]
 - `[AppId]` — override (some apps' `OspMain` hash-checks `argv[0]` against it).
 - `[maxFrames]` — defaults to `0` = run until the window is closed.
 
+### The guest libstdc++ (required)
+
+Apps call into the ARM **libstdc++ 3.4.12** they were linked against, and they
+*inline* half of it — `std::string::size()`, `c_str()`, `operator[]` and the
+destructor all read the COW `_Rep` header directly. So bada-hle maps the real
+library as a second guest image rather than emulating it method by method.
+
+The bada SDK ships it at
+`Tools/Toolchains/ARM/arm-bada-eabi/lib/libstdc++.so.6.0.12` (soft-float) and
+`.../lib/hard/armv6/vfp/libstdc++.so.6.0.12` (hard-float — what Fruit Ninja and
+PvZ need). bada-hle refuses to start without one. Point it at yours with any of:
+
+- `--libstdcxx <path>` or `BADA_LIBSTDCXX=<path>`
+- `BADA_SDK=<sdk-root>` — the right multilib is picked from the app's float ABI
+- copy both next to `bada-hle` as `libstdc++-hard.so` and `libstdc++-soft.so`
+
+`--no-libstdcxx` falls back to the HLE stdc++. Most apps do not get past their
+loading screen that way.
+
 The window auto-sizes to the binary's own viewport (landscape vs portrait).
