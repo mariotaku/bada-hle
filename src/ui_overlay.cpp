@@ -121,7 +121,7 @@ void draw(SDL_Window* win) {
             ww = 200;
         }
         char title[64];
-        snprintf(title, sizeof title, "edit%u", f->obj); // identity only; not shown
+        snprintf(title, sizeof title, "edit%u.%d", f->obj, f->generation); // identity; not shown
         // Give the frame room for the text row and the command buttons.
         if (nk_begin(g_ctx, title, nk_rect(wx, wy, ww, wh + 48),
                      NK_WINDOW_BORDER | NK_WINDOW_NO_SCROLLBAR)) {

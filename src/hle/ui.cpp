@@ -68,6 +68,7 @@ void ef_construct(Cpu& c) {
 void ef_settext(Cpu& c) {
     if (hle::EditField* f = field(c.arg32(0))) {
         f->text = hle::osp_string_get(c, c.arg32(1));
+        f->generation++; // the overlay's widget state no longer fits
     }
     c.set_ret32(0);
 }
@@ -84,8 +85,19 @@ void ef_gettextlength(Cpu& c) {
 }
 void ef_showkeypad(Cpu& c) {
     if (hle::EditField* f = field(c.arg32(0))) {
+        if (!f->visible) {
+            f->generation++; // a new session: the overlay starts fresh
+        }
         f->visible = true;
         printf("[ui] EditField 0x%x keypad shown\n", f->obj);
+    }
+    c.set_ret32(0);
+}
+// ScrollPanel::CloseOverlayWindow() dismisses the overlay keypad. It is called
+// on the panel that hosts it, not on the field, and only one keypad is ever up.
+void panel_close_overlay(Cpu& c) {
+    for (auto& [obj, f] : g_fields) {
+        f.visible = false;
     }
     c.set_ret32(0);
 }
@@ -194,6 +206,7 @@ void register_ui() {
     register_handler("_ZN3Osp2Ui8Controls9EditField29SetOverlayKeypadCommandButtonENS1_"
                      "21CommandButtonPositionERKNS_4Base6StringEi",
                      ef_set_command_button);
+    register_handler("_ZN3Osp2Ui8Controls11ScrollPanel18CloseOverlayWindowEv", panel_close_overlay);
     register_handler("_ZN3Osp2Ui7Control12SetShowStateEb", ctl_setshowstate);
     register_handler("_ZN3Osp2Ui7Control4ShowEv", ctl_show);
     register_handler("_ZN3Osp2Ui7Control4DrawEv", ret_ok); // host-drawn: nothing to do

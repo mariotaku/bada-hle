@@ -1095,7 +1095,8 @@ int main(int argc, char** argv) {
         if (const char* cp = getenv("BADA_CONTROL_PORT")) { // localhost TCP control server
             start_control_server(atoi(cp), control_exec);
         }
-        const uint32_t kFrameMs = 16; // ~60 fps target
+        const uint32_t kFrameMs = 16;        // host loop granularity
+        uint32_t next_tick = SDL_GetTicks(); // when the app's timer is next due
         int frames = 0;
         uint32_t fps_t0 = SDL_GetTicks(); // window-title FPS counter
         int fps_frames = 0;
@@ -1177,33 +1178,50 @@ int main(int argc, char** argv) {
                 g_gesture.pop_front();
                 feed_touch(cpu, win, st.kind, st.x, st.y);
             }
-            if (ote) { // OnTimerExpired self-arms the timer and calls Draw()
-                uint32_t rr = 0;
-                if (!cpu.run_guest(ote, {cpu.app_instance, cpu.timer_obj}, rr)) {
-                    break;
+            // The app drives its own rate: OnTimerExpired ends by re-arming the
+            // one-shot timer with the time left in its period (PvZ asks for
+            // 100 ms). Firing it once per host frame instead runs the app's whole
+            // clock at our frame rate -- the game plays several times too fast.
+            bool ticked = false;
+            if (ote) {
+                if ((int32_t)(SDL_GetTicks() - next_tick) >= 0) {
+                    uint32_t rr = 0;
+                    if (!cpu.run_guest(ote, {cpu.app_instance, cpu.timer_obj}, rr)) {
+                        break;
+                    }
+                    uint32_t iv = cpu.timer_interval_ms ? cpu.timer_interval_ms : kFrameMs;
+                    next_tick = SDL_GetTicks() + iv;
+                    ticked = true;
                 }
             } else {
                 glClear(GL_COLOR_BUFFER_BIT);
                 SDL_GL_SwapWindow(win);
+                ticked = true;
             }
             overlay::pump(cpu);        // replay mocked-UI input into the app
             hle::user_event_pump(cpu); // deliver Control::SendUserEvent posts
             hle::player_pump(cpu);     // signal no-op video clips as ended (intro skip)
             audio_pump(cpu);       // AudioOut buffer-end heartbeat for the guest mixer
-            if (++frames == 1) {
+            if (ticked && ++frames == 1) {
                 printf("[boot] first frame drawn\n");
             }
-            // Pace to ~60 fps: sleep only the time left in this frame's budget,
-            // not a flat 16 ms on top of the work (which capped us at ~45 fps).
-            uint32_t work = SDL_GetTicks() - frame_start;
-            busy_ms += work;
-            if (work < kFrameMs) {
-                SDL_Delay(kFrameMs - work);
+            // Sleep until the app's next tick, but wake at least every kFrameMs
+            // so window events still get answered between slow ticks.
+            uint32_t now = SDL_GetTicks();
+            busy_ms += now - frame_start;
+            uint32_t wake = next_tick;
+            if ((int32_t)(wake - now) > (int32_t)kFrameMs) {
+                wake = now + kFrameMs;
             }
-            if (uint32_t dt = SDL_GetTicks() - fps_t0; ++fps_frames, dt >= 500) {
+            if ((int32_t)(wake - now) > 0) {
+                SDL_Delay(wake - now);
+            }
+            // Count what the app actually drew, not how often the host loop ran.
+            if (uint32_t dt = SDL_GetTicks() - fps_t0; fps_frames += ticked, dt >= 500) {
                 char title[256];
+                int n = fps_frames ? fps_frames : 1; // a single slow tick can span the window
                 snprintf(title, sizeof title, "%s %dfps (%.1fms cpu)", base_title.c_str(),
-                         (int)(fps_frames * 1000.0 / dt + 0.5), (double)busy_ms / fps_frames);
+                         (int)(fps_frames * 1000.0 / dt + 0.5), (double)busy_ms / n);
                 SDL_SetWindowTitle(win, title);
                 fps_t0 += dt;
                 fps_frames = 0;

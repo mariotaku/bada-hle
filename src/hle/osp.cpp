@@ -392,8 +392,24 @@ void timer_construct(Cpu& c) {
     c.timer_obj = c.arg32(0);
     c.set_ret32(0);
 }
+// Timer::Start(msec) is one-shot: the app re-arms it at the end of every
+// OnTimerExpired with the time left in its own period. Honour that interval --
+// driving OnTimerExpired once per rendered frame instead runs the app's whole
+// clock at the host's frame rate (PvZ asks for 100 ms and ran ~6x too fast).
 void timer_start(Cpu& c) {
     c.timer_active = true;
+    uint32_t iv = c.arg32(1);
+    static bool said = false;
+    if (!said) { // the app's target rate. It re-arms with the time left in its
+        said = true; // period after that, so the value drifts every tick.
+        printf("[osp] Timer::Start(%u ms) -> the app wants %.1f ticks/s\n", iv,
+               iv ? 1000.0 / iv : 0.0);
+    }
+    c.timer_interval_ms = iv;
+    c.set_ret32(0);
+}
+void timer_cancel(Cpu& c) {
+    c.timer_active = false;
     c.set_ret32(0);
 }
 
@@ -468,6 +484,7 @@ void register_osp() {
     register_handler("_ZN3Osp4Base7Runtime5TimerC2Ev", stub_ctor);
     register_handler("_ZN3Osp4Base7Runtime5Timer9ConstructERKNS1_19ITimerEventListenerE", timer_construct);
     register_handler("_ZN3Osp4Base7Runtime5Timer5StartEi", timer_start);
+    register_handler("_ZN3Osp4Base7Runtime5Timer6CancelEv", timer_cancel);
     register_handler("_ZN3Osp4Base7Runtime5Timer6CancelEv", ret_ok);
 
     // Control::GetBounds(int&,int&,int&,int&) const -- viewport size for Draw()

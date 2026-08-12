@@ -204,6 +204,69 @@ void bb_setbyte(Cpu& c) {
     c.set_ret32(0);
 }
 
+// BufferBase, the ByteBuffer half the app uses to read bytes back out.
+void bb_getlimit(Cpu& c) {
+    auto it = g_bufs.find(c.arg32(0));
+    c.set_ret32(it == g_bufs.end() ? 0 : (uint32_t)it->second.limit);
+}
+void bb_setposition(Cpu& c) {
+    auto it = g_bufs.find(c.arg32(0));
+    if (it != g_bufs.end()) {
+        it->second.pos = (int)c.arg32(1);
+    }
+    c.set_ret32(0);
+}
+// Flip(PositionTo): limit = position, position = 0 -- switches a buffer from
+// filling to draining.
+void bb_flip(Cpu& c) {
+    auto it = g_bufs.find(c.arg32(0));
+    if (it != g_bufs.end()) {
+        it->second.limit = it->second.pos;
+        it->second.pos = 0;
+    }
+    c.set_ret32(0);
+}
+// GetArray(byte* dst, int index, int count)
+void bb_getarray(Cpu& c) {
+    auto it = g_bufs.find(c.arg32(0));
+    uint32_t dst = c.arg32(1);
+    int index = (int)c.arg32(2), count = (int)c.arg32(3);
+    if (it == g_bufs.end() || index < 0 || count < 0 || index + count > it->second.cap) {
+        c.set_ret32(0x80000000);
+        return;
+    }
+    std::vector<uint8_t> b((size_t)count);
+    if (count) {
+        c.read_mem(it->second.data + index, b.data(), (uint32_t)count);
+        c.write_mem(dst, b.data(), (uint32_t)count);
+    }
+    c.set_ret32(0);
+}
+
+// ---- Osp::Text::AsciiEncoding ----
+// GetBytesN(const String&) returns a *new* ByteBuffer holding the string as
+// ASCII. PvZ reads the name the player typed back out this way, so a stub
+// handed it an empty name and it just asked again.
+void ascii_ctor(Cpu& c) {
+    uint32_t o = c.arg32(0);
+    if (o) {
+        c.write_u32(o, c.noop_vtable());
+    }
+    c.set_ret32(o);
+}
+void ascii_getbytesn(Cpu& c) {
+    std::string s = read_string(c, c.arg32(1));
+    uint32_t obj = c.make_stub_object(32);
+    uint32_t data = c.alloc(s.size() + 1, 4);
+    if (!s.empty()) {
+        c.write_mem(data, s.data(), (uint32_t)s.size());
+    }
+    uint8_t z = 0;
+    c.write_mem(data + s.size(), &z, 1);
+    g_bufs[obj] = {data, (int)s.size(), 0, (int)s.size()};
+    c.set_ret32(obj);
+}
+
 // ---- File ----
 void file_ctor(Cpu& c) {
     uint32_t o = c.arg32(0);
@@ -569,6 +632,15 @@ void register_io() {
     register_handler("_ZN3Osp4Base10ByteBufferC2Ev", bb_ctor);
     register_handler("_ZN3Osp4Base10ByteBuffer9ConstructEi", bb_construct);
     register_handler("_ZN3Osp4Base10ByteBuffer9ConstructERKS1_", bb_construct_copy);
+    register_handler("_ZNK3Osp4Base10BufferBase8GetLimitEv", bb_getlimit);
+    register_handler("_ZN3Osp4Base10BufferBase11SetPositionEi", bb_setposition);
+    register_handler("_ZN3Osp4Base10BufferBase4FlipENS0_10PositionToE", bb_flip);
+    register_handler("_ZN3Osp4Base10ByteBuffer8GetArrayEPhii", bb_getarray);
+    register_handler("_ZN3Osp4Text13AsciiEncodingC1Ev", ascii_ctor);
+    register_handler("_ZN3Osp4Text13AsciiEncodingC2Ev", ascii_ctor);
+    register_handler("_ZN3Osp4Text13AsciiEncodingD1Ev", bb_dtor);
+    register_handler("_ZN3Osp4Text13AsciiEncodingD2Ev", bb_dtor);
+    register_handler("_ZNK3Osp4Text13AsciiEncoding9GetBytesNERKNS_4Base6StringE", ascii_getbytesn);
     register_handler("_ZN3Osp4Base10ByteBufferD1Ev", bb_dtor);
     register_handler("_ZN3Osp4Base10ByteBufferD2Ev", bb_dtor);
     register_handler("_ZNK3Osp4Base10ByteBuffer10GetPointerEv", bb_getpointer);
