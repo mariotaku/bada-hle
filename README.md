@@ -36,7 +36,8 @@ The imports split into three buckets:
 |---|---|
 | `Osp::*` framework | HLE — the real work (`src/hle/osp.cpp`, `src/hle/io.cpp`) |
 | GL ES 1.x/2.0 + EGL (`glFoo_1`/`_2`, `sgl*`) | forward to host desktop GL / SDL (`src/hle/gl.cpp`) |
-| libc / libm / `__aeabi_*` / libstdc++ / heap | host runtime + guest libstdc++ primitives (`src/hle/libc.cpp`, `src/hle/stdcxx.cpp`) |
+| libc / libm / `__aeabi_*` / heap | host runtime (`src/hle/libc.cpp`, `src/hle/io.cpp`) |
+| C++ runtime (`std::*`) | the guest's own libstdc++.so, mapped as a second image (required) |
 
 ## Status
 
@@ -51,9 +52,9 @@ Runs the **unmodified ARM binaries** end to end:
 
 This exercises the whole stack: ARM emulation, custom ELF load/reloc, the Osp
 framework HLE (App/Ui/Frame/Timer with synthesized guest vtables), GL/EGL
-delegation, the soft-float `__aeabi_*` runtime, the guest's pre-C++11 libstdc++
-primitives (red-black tree, COW `std::string`, intrusive list), a case-
-insensitive package filesystem, and correct multiple-inheritance thunk handling.
+delegation, the soft-float `__aeabi_*` runtime, a second mapped image for the
+guest's own libstdc++, a case-insensitive package filesystem, and correct
+multiple-inheritance thunk handling.
 
 ## Build
 
@@ -98,7 +99,10 @@ PvZ need). bada-hle refuses to start without one. Point it at yours with any of:
 - `BADA_SDK=<sdk-root>` — the right multilib is picked from the app's float ABI
 - copy both next to `bada-hle` as `libstdc++-hard.so` and `libstdc++-soft.so`
 
-`--no-libstdcxx` falls back to the HLE stdc++. Most apps do not get past their
-loading screen that way.
+There is no fallback. bada-hle used to hand-roll the parts of libstdc++ apps
+call — the COW string, the red-black tree, the intrusive list — but the guest
+inlines enough of the library that a stand-in has to match its layout byte for
+byte anyway. Mapping the real thing does that by construction, and gets
+iostreams and locales for free.
 
 The window auto-sizes to the binary's own viewport (landscape vs portrait).

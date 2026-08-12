@@ -729,14 +729,11 @@ int main(int argc, char** argv) {
          cxxopts::value<std::string>()->default_value(""))   //
         ("libstdcxx", "guest libstdc++.so to map (or env BADA_LIBSTDCXX); found automatically if omitted",
          cxxopts::value<std::string>()->default_value(""))   //
-        ("no-libstdcxx", "do not map a guest libstdc++.so; use the HLE stdc++ instead",
-         cxxopts::value<bool>()->default_value("false"))   //
         ("h,help", "show this help");
     opts.parse_positional({"input", "app-id", "max-frames"});
     opts.positional_help("<app-dir-or-exe> [AppId] [maxFrames]");
 
     std::string input, appid, locale, libstdcxx;
-    bool no_libstdcxx = false;
     int max_frames = 0;
     try {
         auto res = opts.parse(argc, argv);
@@ -749,7 +746,6 @@ int main(int argc, char** argv) {
         max_frames = res["max-frames"].as<int>();
         locale = res["locale"].as<std::string>();
         libstdcxx = res["libstdcxx"].as<std::string>();
-        no_libstdcxx = res["no-libstdcxx"].as<bool>();
     } catch (const std::exception& e) {
         printf("arg error: %s\n%s\n", e.what(), opts.help().c_str());
         return 2;
@@ -839,14 +835,13 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // ---- The real guest libstdc++ (--libstdcxx / BADA_LIBSTDCXX, else found) ----
+    // ---- The guest libstdc++, required (--libstdcxx / BADA_LIBSTDCXX, else found) ----
     // The bada SDK ships the ARM libstdc++.so.6.0.12 these apps were linked
-    // against. Mapping it makes the app's std::* imports run the real code, so
-    // the layouts match by construction -- the guest inlines half of
-    // std::string and reads its _Rep header directly. PvZ does not get past its
-    // loading screen without it, so look for it rather than making every caller
-    // pass a path.
-    if (libstdcxx.empty() && !no_libstdcxx) {
+    // against. Mapping it runs the app's std::* imports on the real code, so the
+    // layouts match by construction -- the guest inlines half of std::string and
+    // reads its _Rep header directly. There is no HLE stand-in to fall back to,
+    // so a missing library is fatal.
+    if (libstdcxx.empty()) {
         std::vector<std::string> searched;
         libstdcxx = find_libstdcxx(img, root, &searched);
         if (libstdcxx.empty()) {
@@ -859,23 +854,17 @@ int main(int argc, char** argv) {
             for (const std::string& p : searched) {
                 printf("  %s\n", p.c_str());
             }
-            printf("(--no-libstdcxx runs on the HLE stdc++ instead; most apps will not"
-                   " get past their loading screen that way.)\n");
             return 1;
         }
     }
     ElfImage libcxx;
-    ElfImage* libcxx_p = nullptr;
-    if (!libstdcxx.empty()) {
-        if (!libcxx.load(libstdcxx, err, guest::LIB_BASE)) {
-            printf("libstdc++ load failed: %s\n", err.c_str());
-            return 1;
-        }
-        libcxx_p = &libcxx;
+    if (!libcxx.load(libstdcxx, err, guest::LIB_BASE)) {
+        printf("libstdc++ load failed: %s\n", err.c_str());
+        return 1;
     }
 
     Cpu cpu;
-    if (!cpu.init(img, err, libcxx_p)) {
+    if (!cpu.init(img, err, &libcxx)) {
         printf("cpu init failed: %s\n", err.c_str());
         return 1;
     }

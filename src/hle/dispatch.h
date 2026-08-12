@@ -36,7 +36,6 @@ void register_libc();
 void register_gl();
 void register_osp();
 void register_io();
-void register_stdcxx();
 void register_ui();
 
 // Osp::Base::String <-> host string, on a guest String object (osp.cpp). The UI
