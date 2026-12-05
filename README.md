@@ -106,3 +106,9 @@ byte anyway. Mapping the real thing does that by construction, and gets
 iostreams and locales for free.
 
 The window auto-sizes to the binary's own viewport (landscape vs portrait).
+
+## License
+
+bada-hle is licensed under the GNU General Public License, version 3. See
+[LICENSE](LICENSE). Third-party components retain the license terms and notices
+included with their source.
